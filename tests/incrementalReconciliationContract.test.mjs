@@ -16,11 +16,13 @@ test('incremental import retains verified matching, conflict checks and immutabl
   assert.match(page, /kind: 'invoice'/)
   assert.match(page, /kind: 'result'/)
   assert.match(page, /await finalizeReconciliationBatch\(/)
-  assert.match(page, /const updateResults = await Promise\.all\(updates\)/)
-  assert.ok(page.indexOf('await finalizeReconciliationBatch(') < page.indexOf('const updateResults = await Promise.all(updates)'),
+  assert.match(page, /const updateResults = await Promise\.all\(updates\.slice/)
+  assert.ok(page.indexOf('await finalizeReconciliationBatch(') < page.indexOf('const updateResults = await Promise.all(updates.slice'),
     'order projections can only be written after a finalized import snapshot')
   assert.doesNotMatch(page, /monthly_invoice_reconciliation_results'\)\.delete\(\)/)
   assert.match(page, /matched_customer_name_mismatch/)
+  assert.match(page, /query\.eq\('updated_at', order\.updated_at\)/)
+  assert.match(page, /loadCycleRows<DeliveryOrder>/)
 })
 
 test('batch chunks are sequential and cannot retry a failed ambiguous write', async () => {
@@ -56,3 +58,4 @@ test('CI verifies tracked reconciliation source rather than mutating it with his
   assert.match(workflow, /pnpm exec tsc --noEmit --pretty false/)
   assert.match(workflow, /pnpm exec vite build/)
 })
+

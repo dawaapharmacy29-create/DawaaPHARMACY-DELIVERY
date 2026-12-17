@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { CheckCircle2, Pencil, X, XCircle } from 'lucide-react'
 import { duplicateReasonLabel, formatMoney } from '../lib/helpers'
 import { supabase } from '../lib/supabase'
+import { isRiderOrderCountable, orderDecisionReason } from '../lib/duplicateVisitAccounting'
 
 type OrderDetailsModalProps = {
   order: any
@@ -120,7 +121,7 @@ export default function OrderDetailsModal({
 
   if (!order) return null
   const finalStatus = valueOf(order, 'final_count_status')
-  const countable = order.is_countable === true ? 'نعم' : 'لا'
+  const countable = isRiderOrderCountable(order) ? 'نعم' : 'لا'
   const multiplier = Number(order.order_multiplier ?? 1)
   const amount = Number(order.invoice_amount ?? order.invoice_value ?? 0)
   const duplicate = Boolean(order.is_duplicate_invoice || order.duplicate_reason)
@@ -164,6 +165,7 @@ export default function OrderDetailsModal({
             {showTechnical && <Detail label="حالة بي كونكت" value={valueOf(order, 'bconnect_match_status')} />}
             {showTechnical && <Detail label="حالة الاحتساب الفنية" value={finalStatus} />}
             <Detail label="يدخل في حساب المندوب؟" value={countable} />
+            <Detail label="سبب قرار الاحتساب" value={orderDecisionReason(order)} />
             <Detail label="معامل الأوردر" value={String(multiplier)} />
             <Detail label="دكتور التحضير" value={valueOf(order, 'preparing_doctor_name')} />
             <Detail label="وقت التسجيل" value={dateValue(order.registered_at || order.created_at)} />
@@ -219,3 +221,4 @@ export default function OrderDetailsModal({
     </div>
   )
 }
+

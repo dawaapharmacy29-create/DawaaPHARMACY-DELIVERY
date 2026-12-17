@@ -10,7 +10,7 @@ import { finalizeReconciliationBatch, writeReconciliationBatchChunks } from '../
 import { fetchAllRows } from '../../lib/fetchAllRows'
 import { DeliveryOrder, Rider, InternalTrip, Attendance } from '../../lib/types'
 import { getRiders } from '../../lib/delivery'
-import { riderOrderEarning } from '../../lib/duplicateVisitAccounting'
+import { riderOrderEarning, isRiderOrderCountable, orderDecisionState, orderDecisionReason, tripDecisionState, type OrderDecisionState } from '../../lib/duplicateVisitAccounting'
 import { duplicateReasonLabel, formatCairoDateTime, formatMoney, getOperationalPeriod, wildcardMatchText } from '../../lib/helpers'
 import { findInvoiceEvidenceConflicts, isConfirmedAdminExclusion, preserveHumanDecision, selectVerifiedSystemInvoice } from '../../lib/reconciliationDecision'
 import OrderDetailsModal from '../../components/OrderDetailsModal'
@@ -19,6 +19,22 @@ import CycleSelector from '../../components/CycleSelector'
 // Build-time review patches inject actions that use these icons in some workflows.
 void Trash2
 void Pencil
+
+const isPayableOrder = isRiderOrderCountable
+
+function cairoToday(): string {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  return ['year','month','day'].map(type => parts.find(part => part.type === type)?.value || '').join('-')
+}
+
+// Work date is the accounting boundary; fall back for legacy rows.
+async function loadCycleRows<T>(table: string, fallbackColumn: string, from: string, to: string): Promise<T[]> {
+  const [primary, legacy] = await Promise.all([
+    fetchAllRows<T>({ table, filters: [{ column: 'work_date', operator: 'gte', value: from }, { column: 'work_date', operator: 'lte', value: to }], orderColumn: 'registered_at', ascending: false }),
+    fetchAllRows<T>({ table, filters: [{ column: 'work_date', operator: 'is', value: null }, { column: fallbackColumn, operator: 'gte', value: from }, { column: fallbackColumn, operator: 'lte', value: to }], orderColumn: 'registered_at', ascending: false }),
+  ])
+  return [...primary, ...legacy].sort((a, b) => String((b as any).registered_at || '').localeCompare(String((a as any).registered_at || '')) || String((a as any).id).localeCompare(String((b as any).id)))
+}
 
 type FilterKey = 'all' | 'counted' | 'pending' | 'not_found' | 'failed' | 'duplicate' | 'multiplier' | 'customer_mismatch' | 'deleted' | 'previous_cycle'
 
@@ -257,7 +273,9 @@ export default function Reconciliation() {
   const period = useMemo(() => getOperationalPeriod(), [])
   const selectedFrom = searchParams.get('from') || period.start
   const selectedTo = searchParams.get('to') || period.end
+  const todayOnly = searchParams.get('date') === 'today'
   const [orders, setOrders] = useState<DeliveryOrder[]>([])
+  const [incompleteData, setIncompleteData] = useState(false)
   const loadSequenceRef = useRef(0)
   const decisionRevisionRef = useRef(0)
   const [trips, setTrips] = useState<InternalTrip[]>([])
@@ -308,7 +326,8 @@ export default function Reconciliation() {
 
   useEffect(() => {
     void loadAll()
-  }, [selectedFrom, selectedTo])
+  }, [selectedFrom, selectedTo, todayOnly])
+  useEffect(() => { setReport(null); setMissingFromRiders([]); setSelectedOrderIds([]) }, [selectedFrom, selectedTo])
 
   function applyMainFilter(nextFilter: FilterKey) {
     setFilter(nextFilter)
@@ -362,32 +381,12 @@ export default function Reconciliation() {
     const revisionAtStart = decisionRevisionRef.current
     try {
       setLoading(true)
-      const fromDate = searchParams.get('date') === 'today'
-        ? new Date().toISOString().slice(0, 10)
-        : selectedFrom
-      const toDate = searchParams.get('date') === 'today'
-        ? new Date().toISOString().slice(0, 10)
-        : selectedTo
+      const fromDate = todayOnly ? cairoToday() : selectedFrom
+      const toDate = todayOnly ? cairoToday() : selectedTo
       const [ordersRes, ridersRes, tripsRes, attendanceRes, actionsRes, uploadLogRes] = await Promise.allSettled([
-        fetchAllRows<DeliveryOrder>({
-          table: 'delivery_orders',
-          filters: [
-            { column: 'delivery_date', operator: 'gte', value: fromDate },
-            { column: 'delivery_date', operator: 'lte', value: toDate },
-          ],
-          orderColumn: 'registered_at',
-          ascending: false,
-        }),
+        loadCycleRows<DeliveryOrder>('delivery_orders', 'delivery_date', fromDate, toDate),
         getRiders(),
-        fetchAllRows<InternalTrip>({
-          table: 'internal_trips',
-          filters: [
-            { column: 'trip_date', operator: 'gte', value: fromDate },
-            { column: 'trip_date', operator: 'lte', value: toDate },
-          ],
-          orderColumn: 'registered_at',
-          ascending: false,
-        }),
+        loadCycleRows<InternalTrip>('internal_trips', 'trip_date', fromDate, toDate),
         fetchAllRows<Attendance>({
           table: 'attendance',
           filters: [
@@ -409,6 +408,8 @@ export default function Reconciliation() {
         supabase
           .from('reconciliation_upload_history')
           .select('*')
+          .eq('period_start', selectedFrom)
+          .eq('period_end', selectedTo)
           .order('uploaded_at', { ascending: false })
           .limit(1)
           .maybeSingle(),
@@ -416,14 +417,15 @@ export default function Reconciliation() {
 
       // An old full-page result must never resurrect a just-approved order.
       if (requestId !== loadSequenceRef.current || revisionAtStart !== decisionRevisionRef.current) return
+      setIncompleteData([ordersRes,ridersRes,tripsRes,attendanceRes,actionsRes].some(result => result.status === 'rejected'))
       if (ordersRes.status === 'fulfilled') setOrders(ordersRes.value)
-      else console.error('Failed to load all reconciliation orders', ordersRes.reason)
+      else { setOrders([]); toast.error('تعذر تحميل كل الأوردرات؛ لم نعرض أرقامًا قديمة. حدّث الصفحة.') }
 
       if (ridersRes.status === 'fulfilled') setRiders(ridersRes.value)
       else console.error('Failed to load reconciliation riders', ridersRes.reason)
 
       if (tripsRes.status === 'fulfilled') setTrips(tripsRes.value)
-      else console.error('Failed to load all reconciliation trips', tripsRes.reason)
+      else { setTrips([]); toast.error('تعذر تحميل المشاوير؛ لا تعتمد تقريرًا ناقصًا.') }
 
       if (attendanceRes.status === 'fulfilled') setAttendanceRows(attendanceRes.value)
       else console.error('Failed to load all reconciliation attendance', attendanceRes.reason)
@@ -439,6 +441,7 @@ export default function Reconciliation() {
 
     } catch (error) {
       console.error(error)
+      setIncompleteData(true)
       toast.error('فشل تحميل بيانات المطابقة')
     } finally {
       if (requestId === loadSequenceRef.current) setLoading(false)
@@ -446,6 +449,11 @@ export default function Reconciliation() {
   }
 
   async function updateOrderWithConfirmation(orderId: string, patch: Record<string, unknown>, expectedUpdatedAt?: string | null): Promise<DeliveryOrder> {
+    if (expectedUpdatedAt === undefined) {
+      const snapshot = orders.find(order => order.id === orderId)
+      if (!snapshot) throw new Error('الأوردر غير موجود في القائمة الحالية؛ حدّث البيانات أولًا.')
+      expectedUpdatedAt = snapshot.updated_at ?? null
+    }
     let query = supabase.from('delivery_orders').update(patch).eq('id', orderId)
     if (expectedUpdatedAt !== undefined) {
       query = expectedUpdatedAt === null ? query.is('updated_at', null) : query.eq('updated_at', expectedUpdatedAt)
@@ -456,7 +464,7 @@ export default function Reconciliation() {
       // The database can commit before a network timeout. Verify once, read-only;
       // never resend a potentially completed approval or administrative edit.
       const check = await supabase.from('delivery_orders').select('*').eq('id', orderId).maybeSingle()
-      if (!check.error && check.data && Object.entries(patch).every(([key, value]) =>
+      if (!check.error && check.data && Object.entries(patch).filter(([key]) => key !== 'updated_at').every(([key, value]) =>
         value === null ? (check.data as any)[key] === null : String((check.data as any)[key] ?? '') === String(value))) {
         saved = check.data
       } else {
@@ -543,10 +551,10 @@ export default function Reconciliation() {
     if (isPreviousCycleResolved(order) && filter !== 'previous_cycle') return false
     const inv = normalizeOrderInvoice(order)
     const isFailed = order.status === 'failed'
-    const isDeleted = Boolean((order as any).deleted_at)
+    const decisionState = orderDecisionState(order)
+    const isDeleted = decisionState === 'deleted'
     const isDuplicate = isOrderDuplicate(order)
     const isMultiplier = (order.order_multiplier ?? 1) >= 1.5
-    const finalStatus = (order as any).final_count_status
     const branchName = String((order as any).branch_name || '')
     const reviewStatus = String((order as any).review_status || (order as any).duplicate_review_status || '')
     const issue = activeDrillFilters.issue
@@ -556,7 +564,7 @@ export default function Reconciliation() {
       (!activeDrillFilters.branch || branchName === activeDrillFilters.branch || normalizeBranchName(branchName) === normalizeBranchName(activeDrillFilters.branch)) &&
       (!activeDrillFilters.rider_id || order.rider_id === activeDrillFilters.rider_id) &&
       (!activeDrillFilters.multiplier || Number(order.order_multiplier || 1) >= Number(activeDrillFilters.multiplier)) &&
-      (!activeDrillFilters.countable || String((order as any).is_countable) === activeDrillFilters.countable) &&
+      (!activeDrillFilters.countable || String(isPayableOrder(order)) === activeDrillFilters.countable) &&
       (!issue ||
         (issue === 'missing_branch' && !order.branch_id && !branchName) ||
         (issue === 'missing_rider' && !order.rider_id) ||
@@ -565,10 +573,10 @@ export default function Reconciliation() {
         (issue === 'failed' && isFailed))
     const matchesFilter =
       (filter === 'all' && !isDeleted) ||
-      (filter === 'counted' && ((order as any).is_countable === true || finalStatus === 'counted')) ||
-      (filter === 'pending' && (!finalStatus || String(finalStatus).startsWith('pending'))) ||
-      (filter === 'not_found' && isConfirmedAdminExclusion(order as any) && !isDeleted) ||
-      (filter === 'failed' && isFailed) ||
+      (filter === 'counted' && decisionState === 'counted') ||
+      (filter === 'pending' && decisionState === 'pending') ||
+      (filter === 'not_found' && decisionState === 'excluded') ||
+      (filter === 'failed' && decisionState === 'failed') ||
       (filter === 'duplicate' && isDuplicate && !isDeleted) ||
       (filter === 'multiplier' && isMultiplier && !isDeleted) ||
       (filter === 'customer_mismatch' && String((order as any).bconnect_match_status) === 'matched_customer_name_mismatch' && !isDeleted) ||
@@ -601,7 +609,7 @@ export default function Reconciliation() {
       const status = String((order as any).final_count_status || '')
       if (status === 'pending_duplicate_review') return 0
       if (status === 'excluded_duplicate_already_counted') return 1
-      if ((order as any).is_countable === true) return 2
+      if (isPayableOrder(order)) return 2
       return 3
     }
     return rows.sort((a, b) => {
@@ -619,9 +627,7 @@ export default function Reconciliation() {
   const isBulkApprovalEligible = (order: DeliveryOrder) =>
     order.status === 'delivered' &&
     !(order as any).deleted_at &&
-    (order as any).is_countable !== true &&
-    !String((order as any).final_count_status || '').startsWith('counted') &&
-    !String((order as any).final_count_status || '').startsWith('excluded') &&
+    orderDecisionState(order) === 'pending' &&
     !isConfirmedAdminExclusion(order as any) &&
     !isPreviousCycleResolved(order) &&
     Number(order.order_earning ?? 0) === 0 &&
@@ -635,7 +641,8 @@ export default function Reconciliation() {
   const selectedEligibleIds = selectedOrderIds.filter(id => selectableIds.includes(id))
 
   async function approveSelectedOrders() {
-    if (bulkApproving || !selectedEligibleIds.length) return
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل الاعتماد'); return }
+    if (bulkApproving || uploading || !selectedEligibleIds.length) return
     const reason = reviewedApprovalMode
       ? window.prompt('اكتب سبب اعتماد الفواتير التي راجعتها يدويًا')?.trim()
       : 'اعتماد جماعي من الإدارة بعد مطابقة BConnect'
@@ -659,6 +666,10 @@ export default function Reconciliation() {
             final_count_status: 'counted_manual_approval',
             count_exclusion_reason: null,
             needs_review: false,
+            approval_status: 'approved',
+            review_status: 'approved',
+            review_reason: null,
+            reconciliation_status: 'manually_approved',
             reconciliation_notes: reason,
             updated_at: new Date().toISOString(),
           }, (order as DeliveryOrder & { updated_at?: string }).updated_at ?? null)
@@ -677,6 +688,7 @@ export default function Reconciliation() {
   }
 
   function exportFilteredOrdersXlsx() {
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     if (!filteredOrders.length) {
       toast.error('لا توجد أوردرات ظاهرة لتصديرها')
       return
@@ -715,9 +727,9 @@ export default function Reconciliation() {
         'حالة المطابقة': order.bconnect_match_status || '',
         'حالة الاحتساب النهائية': finalStatus,
         'حالة المراجعة': reviewStatus,
-        'محتسب': (order as any).is_countable === true ? 'نعم' : 'لا',
+        'محتسب': isPayableOrder(order) ? 'نعم' : 'لا',
         'معامل الأوردر': Number(order.order_multiplier || 1),
-        'قيمة احتساب الأوردر': Number((order as any).order_earning || 0),
+        'قيمة احتساب الأوردر': riderOrderEarning(order, Number(rider?.order_rate || 0)),
         'مكرر': isOrderDuplicate(order) ? 'نعم' : 'لا',
         'فاشل': order.status === 'failed' ? 'نعم' : 'لا',
         'غير موجود في B-Connect': order.bconnect_match_status === 'invoice_not_found' ? 'نعم' : 'لا',
@@ -940,17 +952,21 @@ export default function Reconciliation() {
           invoice_amount: Number((order as any).invoice_amount ?? (order as any).invoice_value ?? 0),
         }, candidates, normalizeBranchName)
       }
-      const currentOrders = orders.length ? orders : ((await supabase
-        .from('delivery_orders')
-        .select('*')
-        .gte('delivery_date', selectedFrom)
-         .lte('delivery_date', selectedTo)).data ?? []) as DeliveryOrder[]
+      // Always reconcile a fresh, complete cycle, even when the screen shows one day.
+      const currentOrders = (await loadCycleRows<DeliveryOrder>('delivery_orders','delivery_date',selectedFrom,selectedTo))
+        .filter(order => orderDecisionState(order) !== 'deleted' && !isPreviousCycleResolved(order))
+      const cycleDuplicates = new Map<string, number>()
+      for (const order of currentOrders) {
+        const key = systemInvoiceKey(normalizeOrderInvoice(order), (order as any).branch_name)
+        if (normalizeOrderInvoice(order)) cycleDuplicates.set(key, (cycleDuplicates.get(key) || 0) + 1)
+      }
 
       const orderInvoices = new Set(currentOrders
         .filter(order => Boolean(normalizeOrderInvoice(order)))
         .map(order => systemInvoiceKey(normalizeOrderInvoice(order), (order as any).branch_name)))
-      const updates: any[] = []
+      const updates: { order: DeliveryOrder; patch: Record<string, unknown> }[] = []
       let counted = 0
+      let matchedEvidenceTotal = 0
       let failedExcluded = 0
       let notFound = 0
       let duplicatesPending = 0
@@ -961,9 +977,10 @@ export default function Reconciliation() {
       for (const order of currentOrders) {
         const inv = normalizeOrderInvoice(order)
         const isFailed = order.status === 'failed'
-        const isDuplicate = isOrderDuplicate(order)
+        const isDuplicate = Boolean(order.is_duplicate_invoice || (cycleDuplicates.get(systemInvoiceKey(inv, (order as any).branch_name)) || 0) > 1)
         const isMultiplier = (order.order_multiplier ?? 1) >= 1.5
         const match = findSystemMatch(order)
+        if (match) matchedEvidenceTotal++
         const nameMismatch = Boolean(match && customerNamesDiffer((order as any).customer_name || order.customer_name_snapshot, match.customer_name))
         let reconciliationStatus = 'needs_manual_review'
         let differenceReason = ''
@@ -975,12 +992,11 @@ export default function Reconciliation() {
         // An import is evidence, not an administrative decision. Preserve explicit
         // exclusions and approvals across repeated or partial B-Connect uploads.
         const adminExcluded = isConfirmedAdminExclusion(order as any)
-        const manuallyApproved = order.bconnect_match_status === 'manually_approved'
-        const duplicateDecisionFinal = ['approved', 'rejected'].includes(String((order as any).duplicate_review_status || ''))
+          const duplicateDecisionFinal = ['approved', 'rejected'].includes(String((order as any).duplicate_review_status || ''))
 
-        if (preserveHumanDecision(order as any)) {
+        if (preserveHumanDecision(order as any) || isPayableOrder(order)) {
           reconciliationStatus = adminExcluded ? 'admin_excluded' : duplicateDecisionFinal ? 'duplicate_manager_decision_saved' : 'manual_override'
-          differenceReason = adminExcluded ? 'استبعاد مؤكد بواسطة الإدارة' : duplicateDecisionFinal ? 'قرار الزيارة المحفوظ لا يُلغيه إعادة استيراد الفواتير' : 'اعتماد يدوي محفوظ'
+          differenceReason = adminExcluded ? 'استبعاد مؤكد بواسطة الإدارة' : duplicateDecisionFinal ? 'قرار الزيارة المحفوظ لا يُلغيه إعادة استيراد الفواتير' : 'قرار احتساب مؤكد محفوظ'
           patch = {}
         } else if (isFailed) {
           reconciliationStatus = match ? 'matched_failed_excluded' : 'app_only_failed'
@@ -1012,26 +1028,42 @@ export default function Reconciliation() {
             matched_amount: match.invoice_amount,
             is_countable: false,
             final_count_status: 'pending_duplicate_review',
+            needs_review: true,
+            review_status: 'pending',
             count_exclusion_reason: 'duplicate_requires_admin_approval',
             reconciliation_notes: 'الفاتورة موجودة في ملف السيستم لكنها مكررة وتحتاج اعتماد إداري',
           }
         } else {
-          reconciliationStatus = nameMismatch ? 'matched_customer_name_mismatch' : 'matched'
-          differenceReason = nameMismatch ? 'رقم الفاتورة مطابق لكن اسم العميل مختلف ويحتاج مراجعة' : ''
+          const branchDiffers = normalizeBranchName((order as any).branch_name || '') !== normalizeBranchName(match.branch_name || '')
+          const matchStatus = nameMismatch ? 'matched_customer_name_mismatch' : branchDiffers ? 'cross_branch_matched' : 'matched'
+          const otherReview = Boolean(order.needs_review && order.review_reason && !['multiplier_order','pending_reconciliation','invoice_not_found_in_bconnect'].includes(String(order.review_reason)))
+          const requiresReview = isMultiplier || nameMismatch || otherReview
+          reconciliationStatus = requiresReview ? 'needs_manual_review' : matchStatus
+          differenceReason = nameMismatch ? 'رقم الفاتورة مطابق لكن اسم العميل مختلف ويحتاج مراجعة'
+            : isMultiplier ? 'مطابقة الفاتورة مع انتظار اعتماد ×1.5'
+            : otherReview ? 'مطابقة الفاتورة مع وجود سبب مراجعة سابق' : ''
           if (nameMismatch) customerNameMismatches++
-          counted++
           if (isMultiplier) multiplierReview++
           patch = {
             ...patch,
-            bconnect_match_status: nameMismatch ? 'matched_customer_name_mismatch' : 'matched',
+            bconnect_match_status: matchStatus,
             matched_at: new Date().toISOString(),
             matched_amount: match.invoice_amount,
-            is_countable: true,
-            final_count_status: isMultiplier ? 'counted_multiplier_pending_value_review' : (nameMismatch ? 'counted_customer_name_review' : 'counted'),
+            is_countable: !requiresReview,
+            final_count_status: isMultiplier ? 'pending_multiplier_review' : requiresReview ? 'pending_reconciliation' : 'counted',
+            needs_review: requiresReview,
+            review_reason: isMultiplier ? 'multiplier_order' : nameMismatch ? 'customer_name_mismatch' : otherReview ? order.review_reason : null,
+            review_status: requiresReview ? 'pending' : 'auto_approved_invoice',
+            approval_status: requiresReview ? 'pending' : (order as any).approval_status || 'pending',
             count_exclusion_reason: null,
-            reconciliation_notes: nameMismatch ? `الفاتورة تحتسب لأن الرقم مطابق، مع اختلاف اسم العميل: التطبيق (${(order as any).customer_name || order.customer_name_snapshot || '—'}) / السيستم (${match.customer_name || '—'})` : (isMultiplier ? 'مطابقة ومحتاجة مراجعة قيمة ×1.5' : 'مطابقة مع ملف السيستم وتحتسب'),
+            reconciliation_status: reconciliationStatus,
+            reconciliation_notes: [differenceReason || 'مطابقة مع ملف السيستم', match.invoice_date ? 'تاريخ الفاتورة: ' + match.invoice_date : '', branchDiffers ? 'مصدر الفاتورة: ' + match.branch_name : ''].filter(Boolean).join(' — '),
           }
         }
+
+        const projected = { ...order, ...patch }
+        const effectiveState = orderDecisionState(projected)
+        if (effectiveState === 'counted') counted++
 
         resultRows.push({
           batch_id: batchId,
@@ -1051,12 +1083,12 @@ export default function Reconciliation() {
           system_customer_name: match?.customer_name ?? null,
           app_branch_name: (order as any).branch_name || null,
           system_branch_name: match?.branch_name ?? null,
-          is_countable: Boolean((patch as any).is_countable ?? (order as any).is_countable),
-          needs_review: adminExcluded || manuallyApproved || duplicateDecisionFinal ? false : nameMismatch || !Boolean((patch as any).is_countable),
+          is_countable: effectiveState === 'counted',
+          needs_review: effectiveState === 'pending',
           raw_json: { order, system: match || null },
         })
 
-        if (Object.keys(patch).length) updates.push(supabase.from('delivery_orders').update(patch).eq('id', order.id))
+        if (Object.keys(patch).length) updates.push({ order, patch })
       }
 
       // Cash/credit invoices ARE valid proof when a delivery order matches.
@@ -1113,13 +1145,26 @@ export default function Reconciliation() {
       // A failed or interrupted batch must never change rider count/earnings.
       // Apply computed order projections only after the immutable source and
       // result snapshot have both been persisted and the batch finalized.
-      const updateResults = await Promise.all(updates)
-      const failedUpdate = updateResults.find(result => result.error)
-      if (failedUpdate?.error) throw failedUpdate.error
+      let unconfirmedUpdates = 0
+      // Bound concurrency and compare the exact read version. Re-import must not
+      // overwrite a manager's decision made while the file was being processed.
+      for (let index = 0; index < updates.length; index += 20) {
+        const updateResults = await Promise.all(updates.slice(index, index + 20).map(async ({ order, patch }) => {
+          let query = supabase.from('delivery_orders').update(patch).eq('id', order.id)
+          query = order.updated_at ? query.eq('updated_at', order.updated_at) : query.is('updated_at', null)
+          return query.select('id')
+        }))
+        unconfirmedUpdates += updateResults.filter(result => result.error || result.data?.length !== 1).length
+      }
+      if (unconfirmedUpdates) {
+        await loadAll()
+        toast.warning(`تم حفظ دليل المطابقة، لكن لم نؤكد تحديث ${unconfirmedUpdates} أوردر بسبب تغيّر السجلات أو الاتصال. راجع الحالات المحدثة قبل أي قرار؛ لا تعِد رفع الملف تلقائيًا.`)
+        return
+      }
 
       setMissingFromRiders(bconnectOnly.slice(0, 300))
       try {
-        const matchedCount = counted + failedExcluded
+        const matchedCount = matchedEvidenceTotal
         const unmatchedCount = notFound + duplicatesPending + bconnectOnly.length
         await supabase.from('reconciliation_upload_log').insert({
           file_name: file.name,
@@ -1204,6 +1249,7 @@ export default function Reconciliation() {
     ].filter(Boolean)
 
     try {
+      if (!changes.length && String((editingOrder as any).notes || '') === editForm.notes.trim()) { toast.info('لا توجد تغييرات'); return }
       const previousNotes = String(editingOrder.reconciliation_notes || '')
       const editNote = `تعديل إداري (${new Date().toLocaleString('ar-EG')}): ${reason}${changes.length ? ' — ' + changes.join(' | ') : ''}`
 
@@ -1212,42 +1258,49 @@ export default function Reconciliation() {
         // Legacy screens read invoice_no while reconciliation reads invoice_number.
         // An administrative correction must never leave two different identities.
         invoice_no: invoiceNumber,
-        invoice_amount: amount || null,
+        invoice_amount: amount,
+        invoice_value: amount,
+        customer_code: editForm.customer_code.trim() || null,
         customer_code_snapshot: editForm.customer_code.trim() || null,
+        customer_name: editForm.customer_name.trim() || null,
         customer_name_snapshot: editForm.customer_name.trim() || null,
+        customer_phone: editForm.customer_phone.trim() || null,
         customer_phone_snapshot: editForm.customer_phone.trim() || null,
         notes: editForm.notes.trim() || null,
-        bconnect_match_status: 'pending',
-        is_countable: false,
-        final_count_status: 'pending_reconciliation',
-        count_exclusion_reason: null,
-        matched_at: null,
-        matched_amount: 0,
+        // A note edit must not erase a previously verified financial decision.
+        ...(changes.length ? {
+          bconnect_match_status: 'pending', bconnect_invoice_id: null,
+          is_countable: false, final_count_status: 'pending_reconciliation',
+          approval_status: 'pending', review_status: 'pending', needs_review: true,
+          review_reason: 'admin_data_edit', reconciliation_status: 'pending_reconciliation',
+          count_exclusion_reason: null, matched_at: null, matched_amount: 0,
+        } : {}),
         reconciliation_notes: previousNotes ? `${previousNotes}\n${editNote}` : editNote,
         updated_at: new Date().toISOString(),
-      })
+      }, editingOrder.updated_at ?? null)
 
       // نحاول نحفظ سجل تعديل مستقل لو الجدول موجود، ولو فشل لا نعطل التعديل الأساسي.
       try {
-        await supabase.from('delivery_order_invoice_edit_history').insert({
-          order_id: editingOrder.id,
-          old_invoice_number: oldInvoice,
-          new_invoice_number: invoiceNumber,
-          old_customer_code: oldCode || null,
-          new_customer_code: editForm.customer_code.trim() || null,
-          old_customer_name: oldName || null,
-          new_customer_name: editForm.customer_name.trim() || null,
-          old_customer_phone: oldPhone || null,
-          new_customer_phone: editForm.customer_phone.trim() || null,
-          reason,
-          edited_by_name: 'مدير الفرع',
-          edited_at: new Date().toISOString(),
-        } as any)
+        if (oldInvoice !== invoiceNumber) {
+          const { error: historyError } = await supabase.from('delivery_order_invoice_edit_history').insert({
+            order_id: editingOrder.id,
+            old_invoice_number: oldInvoice,
+            new_invoice_number: invoiceNumber,
+            reason: [reason, ...changes].join(' | '),
+            edited_by_name: 'مدير الفرع',
+            rider_id: editingOrder.rider_id,
+            rider_name: (editingOrder as any).rider_name || null,
+            branch_id: editingOrder.branch_id,
+            branch_name: (editingOrder as any).branch_name || null,
+          } as any)
+          if (historyError) throw historyError
+        }
       } catch (auditError) {
         console.warn('Order edit history was not saved, main order update succeeded', auditError)
+        toast.warning('حُفظ التعديل وملاحظته، لكن تعذر سجل تعديل رقم الفاتورة المستقل')
       }
 
-      toast.success('تم تعديل بيانات الأوردر وإرجاعه للمطابقة')
+      toast.success(changes.length ? 'تم تعديل بيانات الأوردر وإرجاعه للمطابقة' : 'تم تحديث الملاحظات بدون تغيير الاحتساب')
       setEditingOrder(null)
     } catch (error: any) {
       console.error(error)
@@ -1258,23 +1311,34 @@ export default function Reconciliation() {
   async function handleManualMatch(orderId: string) {
     try {
       const order = orders.find(o => o.id === orderId)
-      const duplicate = Boolean(order && isOrderDuplicate(order))
-      if (duplicate && (!order?.duplicate_reason || (order as any).duplicate_review_status !== 'approved')) {
-        toast.error('الأوردر مكرر في نفس الفرع؛ راجع سبب التكرار من بطاقة الأوردر هنا ثم اعتمده')
+      if (!order || orderDecisionState(order) === 'deleted' || order.status !== 'delivered') {
+        toast.error('اعتماد الأوردر يتطلب تأكيد التسليم أولًا')
         return
       }
-      const isMultiplier = ((order?.order_multiplier ?? 1) >= 1.5)
+      if (isPreviousCycleResolved(order)) { toast.error('سبق احتساب هذه الفاتورة في دورة سابقة'); return }
+      if (isOrderDuplicate(order) && (!order.duplicate_reason || order.duplicate_review_status !== 'approved')) {
+        toast.error('الأوردر مكرر؛ استخدم قرار التكرار أولًا')
+        return
+      }
+      const isMultiplier = Number(order.order_multiplier ?? 1) >= 1.5
+      const reason = window.prompt(isMultiplier ? 'اكتب سبب اعتماد الأوردر ومعامل ×1.5 بعد مراجعة الفاتورة' : 'اكتب سبب الاعتماد اليدوي بعد مراجعة الفاتورة')?.trim()
+      if (!reason || reason.length < 5) { toast.warning('يلزم سبب واضح للاعتماد اليدوي'); return }
+      if (!window.confirm(`تأكيد اعتماد فاتورة ${normalizeOrderInvoice(order)} ${isMultiplier ? 'بمعامل ×1.5' : 'بمعامل ×1'}؟\nالسبب: ${reason}`)) return
+      const previousNotes = String(order.reconciliation_notes || '').trim()
       const patch = {
         bconnect_match_status: 'manually_approved',
         is_countable: true,
         final_count_status: isMultiplier ? 'counted_multiplier_manual_approval' : 'counted_manual_approval',
         count_exclusion_reason: null,
-        needs_review: isMultiplier,
-        reconciliation_notes: isMultiplier ? 'اعتماد يدوي — أوردر ×1.5 ما زال للمراجعة الإدارية' : 'اعتماد يدوي بواسطة الإدارة',
+        not_countable: false, excluded_from_incentive: false,
+        needs_review: false, review_reason: null,
+        approval_status: 'approved', review_status: 'approved', reconciliation_status: 'manually_approved',
+        reconciliation_notes: [previousNotes, 'اعتماد يدوي: ' + reason].filter(Boolean).join('\n'),
         updated_at: new Date().toISOString(),
       }
-      await updateOrderWithConfirmation(orderId, patch)
-      toast.success('تمت المطابقة اليدوية بدون إعادة تحميل الصفحة')
+      const saved = await updateOrderWithConfirmation(orderId, patch, order.updated_at ?? null)
+      if (!isPayableOrder(saved)) throw new Error('تم حفظ القرار لكن الأوردر ما زال غير مؤهل؛ راجع حالته')
+      toast.success('تم الاعتماد وتأكيد الاحتساب')
     } catch (error: any) {
       console.error(error)
       toast.error('فشل المطابقة اليدوية: ' + (error?.message ?? ''))
@@ -1283,20 +1347,25 @@ export default function Reconciliation() {
 
   async function handleMarkNotFound(orderId: string) {
     const selectedOrder = orders.find(order => order.id === orderId)
-    const invoice = selectedOrder ? normalizeOrderInvoice(selectedOrder) : '—'
+    if (!selectedOrder || orderDecisionState(selectedOrder) === 'deleted' || isPreviousCycleResolved(selectedOrder)) return false
+    const invoice = normalizeOrderInvoice(selectedOrder)
+    const reason = window.prompt('اكتب سبب الاستبعاد الإداري بعد التحقق من الفاتورة')?.trim()
+    if (!reason || reason.length < 5) { toast.warning('يلزم سبب واضح للاستبعاد'); return false }
     if (!window.confirm(
       `تأكيد قرار إداري باستبعاد الأوردر صاحب الفاتورة ${invoice} من مستحقات الدليفري؟\n\nغياب الفاتورة من ملف B-Connect وحده ليس دليل رفض. تأكد من اكتمال الملفات ومراجعة الفروع قبل الاعتماد.`,
     )) return false
     try {
       const updatedAt = new Date().toISOString()
       const previousNotes = String((selectedOrder as any)?.reconciliation_notes || '').trim()
-      const decisionNote = `استبعاد مؤكد يدويًا بواسطة الإدارة — ${new Date(updatedAt).toLocaleString('ar-EG')}`
+      const decisionNote = `استبعاد مؤكد يدويًا بواسطة الإدارة — ${reason} — ${new Date(updatedAt).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })}`
       const patch = {
         bconnect_match_status: 'invoice_not_found',
         is_countable: false,
         final_count_status: 'excluded_invoice_not_found',
         count_exclusion_reason: 'marked_not_found_by_admin',
         needs_review: false,
+        approval_status: 'rejected', review_status: 'rejected', review_reason: reason, not_countable: true,
+        reconciliation_status: 'admin_excluded',
         reconciliation_notes: previousNotes ? `${previousNotes}\n${decisionNote}` : decisionNote,
         updated_at: updatedAt,
       } as const
@@ -1322,6 +1391,7 @@ export default function Reconciliation() {
     try {
       await updateOrderWithConfirmation(order.id, {
         deleted_at: new Date().toISOString(),
+        is_deleted: true,
         deleted_by_name: 'مدير الفرع',
         deletion_reason: reason.trim(),
         is_countable: false,
@@ -1345,11 +1415,14 @@ export default function Reconciliation() {
     try {
       await updateOrderWithConfirmation(order.id, {
         deleted_at: null,
+        is_deleted: false,
         restored_at: new Date().toISOString(),
         restored_by_name: 'مدير الفرع',
         restore_reason: reason.trim(),
         final_count_status: 'pending_reconciliation',
-        count_exclusion_reason: null,
+        count_exclusion_reason: null, is_countable: false, not_countable: false, excluded_from_incentive: false,
+        approval_status: 'pending', review_status: 'pending', needs_review: true, review_reason: 'restored_for_review',
+        bconnect_match_status: 'pending', reconciliation_status: 'pending_reconciliation',
         updated_at: new Date().toISOString(),
       })
       toast.success('تمت استعادة الأوردر للمراجعة')
@@ -1370,6 +1443,7 @@ export default function Reconciliation() {
       toast.error('لم أجد المندوب. اكتب الاسم أو username كما هو في صفحة الدليفري')
       return
     }
+    if (target.id === order.rider_id) { toast.warning('الأوردر مسجل بالفعل على هذا المندوب'); return }
     const reason = window.prompt(`سبب تحويل الفاتورة ${normalizeOrderInvoice(order)} إلى ${target.name}؟`)
     if (!reason || reason.trim().length < 5) {
       toast.error('لازم تكتب سبب التحويل')
@@ -1387,7 +1461,8 @@ export default function Reconciliation() {
         branch_id: target.branch_id,
         branch_name: target.branch_name,
         final_count_status: 'pending_reconciliation',
-        is_countable: false,
+        is_countable: false, approval_status: 'pending', review_status: 'pending', needs_review: true,
+        review_reason: 'reassigned_for_review', reconciliation_status: 'pending_reconciliation',
         updated_at: new Date().toISOString(),
       })
       toast.success('تم تحويل الأوردر للمندوب الجديد')
@@ -1397,40 +1472,26 @@ export default function Reconciliation() {
     }
   }
 
-  const isPayableOrder = (order: DeliveryOrder) => {
-    const finalStatus = String((order as any).final_count_status || '')
-    const duplicateReview = String(order.duplicate_review_status || '')
-    if (order.status !== 'delivered' || finalStatus.startsWith('pending') || finalStatus.startsWith('excluded') || finalStatus === 'rejected') return false
-    if (isConfirmedAdminExclusion(order as any)) return false
-    // The original delivered visit keeps its earned credit. Only the extra
-    // duplicate registration requires an explicit second-visit approval.
-    if ((order.is_duplicate_invoice || finalStatus.startsWith('pending_duplicate')) && duplicateReview !== 'approved') return false
-    // A matched order can still carry an unresolved multiplier/value review.
-    // Keep it visible in the review column, never in confirmed payroll.
-    if (order.needs_review || finalStatus.includes('pending_value_review')) return false
-    return (order as any).is_countable === true || finalStatus.startsWith('counted')
-  }
-
   function buildRiderSummaryRows() {
     return riders.map(rider => {
-      const riderOrders = orders.filter(o => o.rider_id === rider.id && !(o as any).deleted_at && !isPreviousCycleResolved(o))
+      const riderOrders = orders.filter(o => o.rider_id === rider.id && orderDecisionState(o) !== 'deleted' && !isPreviousCycleResolved(o))
       const normal = riderOrders.filter(o => isPayableOrder(o) && (o.order_multiplier ?? 1) < 1.5).length
       const multiplier = riderOrders.filter(o => isPayableOrder(o) && (o.order_multiplier ?? 1) >= 1.5).length
       const failed = riderOrders.filter(o => o.status === 'failed').length
-      const wrongAfterReview = riderOrders.filter(o => String((o as any).final_count_status || '').startsWith('excluded') || String((o as any).final_count_status || '') === 'rejected' || isConfirmedAdminExclusion(o as any)).length
+      const wrongAfterReview = riderOrders.filter(o => orderDecisionState(o) === 'excluded').length
       const notFound = riderOrders.filter(o => o.bconnect_match_status === 'invoice_not_found' || String((o as any).final_count_status || '').includes('not_found')).length
       const duplicates = riderOrders.filter(isOrderDuplicate).length
-      const pending = riderOrders.filter(o => !isPayableOrder(o) && o.status !== 'failed' && !String((o as any).final_count_status || '').startsWith('excluded')).length
-      const reviewOrders = riderOrders.filter(o => o.status === 'delivered' && !isConfirmedAdminExclusion(o as any) && (o.needs_review || String((o as any).final_count_status || '').includes('pending_value_review')))
+      const pending = riderOrders.filter(o => orderDecisionState(o) === 'pending').length
+      const reviewOrders = riderOrders.filter(o => o.status === 'delivered' && orderDecisionState(o) === 'pending')
       const reviewUnits = reviewOrders.reduce((sum, o) => sum + Number(o.order_multiplier || 1), 0)
       const reviewAmount = reviewOrders.reduce((sum, o) => {
         const saved = Number(o.order_earning)
         const fallback = Number(o.order_rate || rider.order_rate || 0) * Number(o.order_multiplier || 1)
         return sum + (Number.isFinite(saved) && saved > 0 ? saved : fallback)
       }, 0)
-      const deleted = orders.filter(o => o.rider_id === rider.id && Boolean((o as any).deleted_at)).length
-      const approvedTrips = trips.filter(t => t.rider_id === rider.id && ['approved','completed'].includes(t.status) && !t.needs_review).length
-      const pendingTrips = trips.filter(t => t.rider_id === rider.id && (['pending','pending_approval'].includes(t.status as any) || (['approved','completed'].includes(t.status) && t.needs_review))).length
+      const deleted = orders.filter(o => o.rider_id === rider.id && orderDecisionState(o) === 'deleted').length
+      const approvedTrips = trips.filter(t => t.rider_id === rider.id && tripDecisionState(t) === 'counted').length
+      const pendingTrips = trips.filter(t => t.rider_id === rider.id && tripDecisionState(t) === 'pending').length
       const allTrips = trips.filter(t => t.rider_id === rider.id).length
       const riderAttendance = attendanceRows.filter(a => a.rider_id === rider.id)
       const attendanceDays = new Set(riderAttendance.filter(a => a.check_in_at).map(a => a.work_date)).size
@@ -1549,7 +1610,7 @@ export default function Reconciliation() {
         ...dataRows,
         ['', 'الإجمالي العام', '', total.totalOrders, total.normal, total.multiplier, total.approvedOrders, total.approvedOrderUnits, total.allTrips, total.approvedTrips],
         [],
-        ['ملاحظة: إجمالي وحدات الأوردرات المعتمدة = أوردر ×1 بوحدة واحدة + أوردر ×1.5 بوحدة ونصف. المشاوير المعتمدة تشمل فقط الحالات approved / completed.'],
+        ['ملاحظة: إجمالي وحدات الأوردرات المعتمدة = أوردر ×1 بوحدة واحدة + أوردر ×1.5 بوحدة ونصف. المشاوير المعتمدة تشمل القرارات المؤكدة فقط؛ تستبعد المعلقة والمكررة والمرفوضة.'],
       ]
 
       const ws = SX.utils.aoa_to_sheet(sheetData)
@@ -1641,7 +1702,7 @@ export default function Reconciliation() {
         const tripRate = Number(row.rider.trip_rate || 0)
         const orderAmount = orders.filter(o => o.rider_id === row.rider.id && isPayableOrder(o))
           .reduce((sum, order) => sum + riderOrderEarning(order as any, orderRate), 0)
-        const tripAmount = trips.filter(t => t.rider_id === row.rider.id && ['approved', 'completed'].includes(t.status) && !t.needs_review)
+        const tripAmount = trips.filter(t => t.rider_id === row.rider.id && tripDecisionState(t) === 'counted')
           .reduce((sum, trip) => {
             const saved = Number(trip.trip_earning)
             const fallback = Number(trip.trip_rate || tripRate) * Number(trip.trip_multiplier || 1)
@@ -1699,7 +1760,7 @@ export default function Reconciliation() {
       })
       const tripAuditRows = trips.map(trip => {
         const rider = riderMap.get(trip.rider_id)
-        const counted = ['approved', 'completed'].includes(trip.status) && !trip.needs_review
+        const counted = tripDecisionState(trip) === 'counted'
         const saved = Number(trip.trip_earning)
         const rate = Number(trip.trip_rate || rider?.trip_rate || 0)
         const amount = counted ? (Number.isFinite(saved) && saved > 0 ? saved : rate * Number(trip.trip_multiplier || 1)) : 0
@@ -1755,7 +1816,7 @@ export default function Reconciliation() {
         ['أوردرات معتمدة ×1.5','الأوردرات المعتمدة التي تستحق معامل 1.5.'],
         ['عدد الأوردرات المعتمدة فعليًا','عدد الأوردرات المقبولة بدون تأثير الوزن.'],
         ['إجمالي وحدات الأوردرات المعتمدة','×1 + (×1.5 × 1.5)، وهو الرقم المرجعي لحساب الوحدات.'],
-        ['إجمالي المشاوير المعتمدة','المشاوير بحالة approved أو completed فقط.'],
+        ['إجمالي المشاوير المعتمدة','المشاوير المعتمدة فعليًا بعد استبعاد المعلقة والمكررة والمرفوضة.'],
       ])
       notes['!cols'] = [{wch:34},{wch:85}]
       const notesRange = SX.utils.decode_range('A1:B7')
@@ -1821,24 +1882,25 @@ export default function Reconciliation() {
     return (selectedBranch === 'all' || branch === selectedBranch) &&
       (selectedRider === 'all' || order.rider_id === selectedRider)
   })
-  const activeOrders = scopedOrders.filter(o => !(o as any).deleted_at)
-  const deletedTotal = scopedOrders.filter(o => Boolean((o as any).deleted_at)).length
+  const activeOrders = scopedOrders.filter(o => orderDecisionState(o) !== 'deleted')
+  const deletedTotal = scopedOrders.filter(o => orderDecisionState(o) === 'deleted').length
   const previousCycleTotal = orders.filter(o => isPreviousCycleResolved(o) &&
     (selectedBranch === 'all' || normalizeBranchName((o as any).branch_name || '') === selectedBranch) &&
     (selectedRider === 'all' || o.rider_id === selectedRider)).length
-  const countedTotal = activeOrders.filter(o => (o as any).is_countable === true || (o as any).final_count_status === 'counted').length
+  const countedTotal = activeOrders.filter(isPayableOrder).length
   const failedTotal = activeOrders.filter(o => o.status === 'failed').length
-  const notFoundTotal = activeOrders.filter(o => isConfirmedAdminExclusion(o as any)).length
+  const notFoundTotal = activeOrders.filter(o => orderDecisionState(o) === 'excluded').length
   const duplicateTotal = activeOrders.filter(isOrderDuplicate).length
   const multiplierTotal = activeOrders.filter(o => (o.order_multiplier ?? 1) >= 1.5).length
-  const pendingTotal = activeOrders.filter(o => String((o as any).final_count_status || '').startsWith('pending')).length
-  const riskTotal = failedTotal + notFoundTotal + duplicateTotal + deletedTotal
+  const pendingTotal = activeOrders.filter(o => orderDecisionState(o) === 'pending').length
+  const riskTotal = scopedOrders.filter(o => ['failed','excluded','deleted'].includes(orderDecisionState(o)) || isOrderDuplicate(o)).length
   const riderSummaryRows = buildRiderSummaryRows().filter(row =>
     (selectedBranch === 'all' || normalizeBranchName(row.rider.branch_name || '') === selectedBranch) &&
     (selectedRider === 'all' || row.rider.id === selectedRider)
   )
 
   function exportSummaryCsv() {
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     downloadCsv(`delivery-summary-${selectedFrom}-${selectedTo}.csv`, riderSummaryRows.map(row => ({
       period_start: selectedFrom,
       period_end: selectedTo,
@@ -1868,6 +1930,7 @@ export default function Reconciliation() {
   }
 
   function exportOrdersCsv() {
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     downloadCsv(`delivery-orders-audit-${selectedFrom}-${selectedTo}.csv`, filteredOrders.map(order => ({
       invoice_number: normalizeOrderInvoice(order),
       rider_name: riderMap.get(order.rider_id)?.name || (order as any).rider_name || '',
@@ -1879,7 +1942,7 @@ export default function Reconciliation() {
       order_status: order.status,
       bconnect_status: order.bconnect_match_status || '',
       final_count_status: (order as any).final_count_status || '',
-      is_countable: (order as any).is_countable === true ? 'yes' : 'no',
+      is_countable: isPayableOrder(order) ? 'yes' : 'no',
       multiplier: order.order_multiplier || 1,
       multiplier_reason: order.multiplier_reason || '',
       duplicate: order.is_duplicate_invoice ? 'yes' : 'no',
@@ -1909,19 +1972,20 @@ export default function Reconciliation() {
           <button onClick={() => navigate('/admin')} className="rounded-full bg-white/20 p-2 hover:bg-white/30"><ArrowLeft size={24} /></button>
           <div>
             <h1 className="text-2xl font-black">مطابقة بي كونكت وحساب الدليفري</h1>
-            <p className="text-sm text-white/80">الدورة المحددة: {selectedFrom} إلى {selectedTo} — الفاشل لا يحتسب، والتكرار يحتاج مراجعة</p>
+            <p className="text-sm text-white/80">{todayOnly ? 'عرض يوم ' + cairoToday() : 'الدورة المحددة: ' + selectedFrom + ' إلى ' + selectedTo} — الفاشل لا يحتسب، والتكرار يحتاج مراجعة</p>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl space-y-4 p-4">
         <CycleSelector from={selectedFrom} to={selectedTo} onApply={handleCycleApply} />
+        {incompleteData && <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm font-bold text-amber-900">البيانات غير مكتملة؛ لا تعتمد الإجماليات أو تصدر المرتبات قبل التحديث.</div>}
 
         <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
           <Kpi label="تسجيلات الدليفري" value={scopedOrders.length} />
           <Kpi label="محتسبة بعد المطابقة" value={countedTotal} tone="green" />
           <Kpi label="فاشلة لا تحتسب" value={failedTotal} tone="red" />
-          <Kpi label="استبعاد بقرار الإدارة" value={notFoundTotal} tone="red" />
+          <Kpi label="مستبعد من المستحقات" value={notFoundTotal} tone="red" />
           <Kpi label="فواتير مكررة" value={duplicateTotal} tone="amber" />
           <Kpi label="أوردرات ×1.5" value={multiplierTotal} tone="blue" />
           <Kpi label="محذوفة محفوظة" value={deletedTotal} tone="amber" />
@@ -2120,7 +2184,7 @@ export default function Reconciliation() {
             <FilterButton active={filter === 'counted'} onClick={() => applyMainFilter('counted')}>محتسبة ({countedTotal})</FilterButton>
             <FilterButton active={filter === 'pending'} onClick={() => applyMainFilter('pending')}>تحتاج قرار ({pendingTotal})</FilterButton>
             <FilterButton active={filter === 'failed'} onClick={() => applyMainFilter('failed')}>فاشلة ({failedTotal})</FilterButton>
-            <FilterButton active={filter === 'not_found'} onClick={() => applyMainFilter('not_found')}>استبعاد إداري ({notFoundTotal})</FilterButton>
+            <FilterButton active={filter === 'not_found'} onClick={() => applyMainFilter('not_found')}>مستبعدة ({notFoundTotal})</FilterButton>
             <FilterButton active={filter === 'duplicate'} onClick={() => openDuplicateQueue('all')}>مكررة — الكل ({duplicateTotal})</FilterButton>
             <FilterButton active={filter === 'multiplier'} onClick={() => applyMainFilter('multiplier')}>×1.5 ({multiplierTotal})</FilterButton>
             <FilterButton active={filter === 'deleted'} onClick={() => applyMainFilter('deleted')}>محذوفة ({deletedTotal})</FilterButton>
@@ -2162,8 +2226,8 @@ export default function Reconciliation() {
             {displayedOrders.map(order => {
               const rider = riderMap.get(order.rider_id)
               const inv = normalizeOrderInvoice(order)
-              const finalStatus = (order as any).final_count_status || 'pending'
-              const isCounted = (order as any).is_countable === true || finalStatus === 'counted'
+              const decisionState = orderDecisionState(order)
+              const isCounted = decisionState === 'counted'
               return (
                 <div key={order.id} className="rounded-2xl bg-white p-4 shadow-sm">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -2171,8 +2235,8 @@ export default function Reconciliation() {
                       <div className="mb-2 flex flex-wrap items-center gap-2">
                         {isBulkApprovalEligible(order) && <label className="flex items-center gap-1 text-xs font-bold text-emerald-700"><input type="checkbox" checked={selectedEligibleIds.includes(order.id)} disabled={bulkApproving} onChange={event => setSelectedOrderIds(previous => event.target.checked ? [...new Set([...previous, order.id])] : previous.filter(id => id !== order.id))} /> تحديد</label>}
                         <span className="text-lg font-black">فاتورة {inv}</span>
-                        <StatusPill counted={isCounted} status={order.status} finalStatus={finalStatus} />
-                        {(order.order_multiplier ?? 1) >= 1.5 && <span className="rounded-full bg-blue-100 px-2 py-1 text-xs font-black text-blue-700">×1.5 مراجعة</span>}
+                        <StatusPill state={decisionState} />
+                        {(order.order_multiplier ?? 1) >= 1.5 && <span className="rounded-full bg-blue-100 px-2 py-1 text-xs font-black text-blue-700">{isCounted ? '×1.5 معتمد' : '×1.5 مراجعة'}</span>}
                         {isOrderDuplicate(order) && <span className="rounded-full bg-amber-100 px-2 py-1 text-xs font-black text-amber-700">مكرر</span>}
                         {(order as any).deleted_at && <span className="rounded-full bg-slate-200 px-2 py-1 text-xs font-black text-slate-700">محذوف محفوظ</span>}
                         {String(order.bconnect_match_status || '') === 'invoice_found_non_delivery_type' && <span className="rounded-full bg-violet-100 px-3 py-1 text-xs font-black text-violet-700">رقم موجود — نوع الفاتورة يحتاج مراجعة</span>}
@@ -2182,12 +2246,15 @@ export default function Reconciliation() {
                         <Info label="العميل" value={order.customer_name_snapshot || (order as any).customer_name || 'غير محدد'} />
                         <Info label="كود العميل" value={(order as any).customer_code_snapshot || (order as any).customer_code || '—'} />
                         <Info label="التليفون" value={order.customer_phone_snapshot || (order as any).customer_phone || '—'} />
-                        <Info label="قيمة الفاتورة" value={formatMoney(order.invoice_amount || (order as any).invoice_value || 0)} />
+                        <Info label="قيمة الفاتورة" value={formatMoney((order as any).matched_amount || order.invoice_amount || (order as any).invoice_value || 0)} />
+                         <Info label="مستحق المندوب المؤكد" value={formatMoney(riderOrderEarning(order, Number(rider?.order_rate || 0)))} />
+                         <Info label="حالة التنفيذ" value={friendlyReason(order.status)} />
+                         <Info label="وقت التسليم (القاهرة)" value={order.delivered_at ? formatCairoDateTime(order.delivered_at) : 'لم يتم التسليم'} />
                         <Info label="تاريخ ووقت التسجيل (القاهرة)" value={formatCairoDateTime((order as any).registered_at || (order as any).created_at)} />
                         {!isOrderDuplicate(order) && (
                           <>
                             <Info label="حالة المطابقة" value={friendlyReason(order.bconnect_match_status || 'pending')} />
-                            <Info label="سبب القرار" value={friendlyReason((order as any).count_exclusion_reason)} />
+                            <Info label="سبب القرار" value={(order as any).count_exclusion_reason ? friendlyReason((order as any).count_exclusion_reason) : orderDecisionReason(order)} />
                             <Info label="دكتور التحضير" value={(order as any).preparing_doctor_name || '—'} />
                           </>
                         )}
@@ -2212,12 +2279,12 @@ export default function Reconciliation() {
                       {(order as any).reassignment_reason && <p className="mt-2 rounded-lg bg-blue-50 p-2 text-sm font-bold text-blue-700">سبب التحويل: {(order as any).reassignment_reason}</p>}
                     </div>
                     <div className="flex flex-wrap gap-2 sm:flex-col">
-                      {!(order as any).deleted_at ? (
+                      {decisionState !== 'deleted' ? (
                         <>
                           <button onClick={() => setDetailsOrder(order)} className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 font-black text-white hover:bg-slate-800"><Eye size={18} /> عرض التفاصيل</button>
                           <button onClick={() => openEditOrder(order)} className="flex items-center gap-2 rounded-xl bg-amber-100 px-4 py-2 font-black text-amber-800 hover:bg-amber-200"><Pencil size={18} /> تعديل البيانات</button>
-                          <button onClick={() => handleManualMatch(order.id)} className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 font-black text-white hover:bg-emerald-600"><CheckCircle2 size={18} /> اعتماد يدوي</button>
-                          <button onClick={() => handleMarkNotFound(order.id)} className="flex items-center gap-2 rounded-xl bg-rose-100 px-4 py-2 font-black text-rose-700 hover:bg-rose-200"><XCircle size={18} /> استبعاد</button>
+                          {!isCounted && order.status === 'delivered' && !isPreviousCycleResolved(order) && <button onClick={() => handleManualMatch(order.id)} disabled={bulkApproving || uploading} className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 font-black text-white hover:bg-emerald-600 disabled:opacity-40"><CheckCircle2 size={18} /> {decisionState === 'excluded' ? 'إعادة اعتماد بعد مراجعة' : 'اعتماد يدوي'}</button>}
+                          {decisionState !== 'excluded' && decisionState !== 'failed' && !isPreviousCycleResolved(order) && <button onClick={() => handleMarkNotFound(order.id)} disabled={bulkApproving || uploading} className="flex items-center gap-2 rounded-xl bg-rose-100 px-4 py-2 font-black text-rose-700 hover:bg-rose-200 disabled:opacity-40"><XCircle size={18} /> استبعاد</button>}
                           <button onClick={() => handleReassign(order)} className="flex items-center gap-2 rounded-xl bg-blue-100 px-4 py-2 font-black text-blue-700 hover:bg-blue-200">🔁 تحويل لمندوب</button>
                           <button onClick={() => handleSoftDelete(order)} className="flex items-center gap-2 rounded-xl bg-slate-100 px-4 py-2 font-black text-slate-700 hover:bg-slate-200"><Trash2 size={18} /> حذف مع حفظ البيان</button>
                         </>
@@ -2344,6 +2411,15 @@ function Info({ label, value }: { label: string; value: string }) {
 function friendlyReason(value: unknown) {
   const raw = String(value || '').trim()
   const map: Record<string, string> = {
+    pending: 'بانتظار المطابقة',
+    matched: 'مطابقة صحيحة',
+    cross_branch_matched: 'مطابقة مع فرع آخر',
+    manually_approved: 'معتمد يدويًا',
+    matched_customer_name_mismatch: 'اختلاف اسم العميل يحتاج مراجعة',
+    registered: 'مسجل ولم يتم التسليم',
+    delivered: 'تم التسليم',
+    failed: 'فشل التسليم',
+    returned: 'مرتجع',
     second_visit: 'زيارة ثانية للعميل',
     preparation_error: 'خطأ تجهيز / إعادة توصيل',
     return: 'مرتجع / إعادة حركة',
@@ -2369,9 +2445,9 @@ function DuplicateDecisionPanel({
 }) {
   const currentId = order.id
   const others = siblings.filter(item => item.id !== currentId)
-  const countedOther = others.find(item => (item as any).is_countable === true)
+  const countedOther = others.find(isPayableOrder)
   const failedOther = others.find(item => item.status === 'failed' || String((item as any).final_count_status || '') === 'excluded_failed')
-  const currentDelivered = order.status === 'delivered' || order.status === 'registered'
+  const currentDelivered = order.status === 'delivered'
   const currentPending = String((order as any).final_count_status || '') === 'pending_duplicate_review'
 
   let decisionTitle = 'راجع التسجيلات قبل القرار'
@@ -2401,7 +2477,7 @@ function DuplicateDecisionPanel({
         {siblings.map(item => {
           const isCurrent = item.id === currentId
           const rider = riderMap.get(item.rider_id)
-          const counted = (item as any).is_countable === true
+          const counted = isPayableOrder(item)
           const finalStatus = String((item as any).final_count_status || '')
           const registeredAt = (item as any).registered_at || (item as any).created_at
           const duplicateNote = String((item as any).duplicate_note || '').trim()
@@ -2631,9 +2707,11 @@ function InlineDuplicateDecision({
   )
 }
 
-function StatusPill({ counted, status, finalStatus }: { counted: boolean; status: string; finalStatus: string }) {
-  if (status === 'failed') return <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-black text-rose-700">فاشل لا يحتسب</span>
-  if (counted) return <span className="rounded-full bg-emerald-100 px-2 py-1 text-xs font-black text-emerald-700">محتسب</span>
-  if (finalStatus.includes('not_found')) return <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-black text-rose-700">مستبعد بقرار الإدارة أو قرار قديم يحتاج تدقيق</span>
+function StatusPill({ state }: { state: OrderDecisionState }) {
+  if (state === 'failed') return <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-black text-rose-700">فاشل لا يحتسب</span>
+  if (state === 'excluded') return <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-black text-rose-700">مستبعد</span>
+  if (state === 'deleted') return <span className="rounded-full bg-slate-200 px-2 py-1 text-xs font-black text-slate-700">محذوف محفوظ</span>
+  if (state === 'counted') return <span className="rounded-full bg-emerald-100 px-2 py-1 text-xs font-black text-emerald-700">محتسب</span>
   return <span className="rounded-full bg-amber-100 px-2 py-1 text-xs font-black text-amber-700">تحت المراجعة</span>
 }
+
