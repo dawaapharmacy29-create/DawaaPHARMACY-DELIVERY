@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, ReactNode } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Upload, CheckCircle2, XCircle, Search, AlertTriangle, FileSpreadsheet, Trash2, RotateCcw, Printer, Download, Pencil, Eye } from 'lucide-react'
-import * as XLSX from 'xlsx'
 import { toast } from 'sonner'
 import { supabase } from '../../lib/supabase'
 import { getRiderSession } from '../../lib/auth'
@@ -11,8 +10,9 @@ import { fetchAllRows } from '../../lib/fetchAllRows'
 import { DeliveryOrder, Rider, InternalTrip, Attendance } from '../../lib/types'
 import { getRiders } from '../../lib/delivery'
 import { riderOrderEarning, isRiderOrderCountable, orderDecisionState, orderDecisionReason, tripDecisionState, type OrderDecisionState } from '../../lib/duplicateVisitAccounting'
-import { duplicateReasonLabel, formatCairoDateTime, formatMoney, getOperationalPeriod, wildcardMatchText } from '../../lib/helpers'
+import { duplicateReasonLabel, formatCairoDateTime, formatMoney, getOperationalPeriod } from '../../lib/helpers'
 import { findInvoiceEvidenceConflicts, isConfirmedAdminExclusion, preserveHumanDecision, selectVerifiedSystemInvoice } from '../../lib/reconciliationDecision'
+import { compileReviewSearch, normalizeReviewSearch, pageBounds } from '../../lib/reconciliationSearch'
 import OrderDetailsModal from '../../components/OrderDetailsModal'
 import CycleSelector from '../../components/CycleSelector'
 
@@ -21,6 +21,7 @@ void Trash2
 void Pencil
 
 const isPayableOrder = isRiderOrderCountable
+const ORDER_PAGE_SIZE = 35
 
 function cairoToday(): string {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
@@ -285,6 +286,9 @@ export default function Reconciliation() {
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState<FilterKey>('all')
   const [searchTerm, setSearchTerm] = useState('')
+  const [requestedPage, setRequestedPage] = useState(0)
+  const detailsRequestRef = useRef(0)
+  const [detailsLoading, setDetailsLoading] = useState(false)
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([])
   const [bulkApproving, setBulkApproving] = useState(false)
   const [reviewedApprovalMode, setReviewedApprovalMode] = useState(false)
@@ -327,7 +331,8 @@ export default function Reconciliation() {
   useEffect(() => {
     void loadAll()
   }, [selectedFrom, selectedTo, todayOnly])
-  useEffect(() => { setReport(null); setMissingFromRiders([]); setSelectedOrderIds([]) }, [selectedFrom, selectedTo])
+  useEffect(() => { setReport(null); setMissingFromRiders([]); setSelectedOrderIds([]); detailsRequestRef.current += 1; setDetailsLoading(false); setDetailsOrder(null) }, [selectedFrom, selectedTo, todayOnly])
+  useEffect(() => { setRequestedPage(0); setSelectedOrderIds([]) }, [filter, searchTerm, searchParams, selectedFrom, selectedTo, todayOnly])
 
   function applyMainFilter(nextFilter: FilterKey) {
     setFilter(nextFilter)
@@ -383,66 +388,51 @@ export default function Reconciliation() {
       setLoading(true)
       const fromDate = todayOnly ? cairoToday() : selectedFrom
       const toDate = todayOnly ? cairoToday() : selectedTo
-      const [ordersRes, ridersRes, tripsRes, attendanceRes, actionsRes, uploadLogRes] = await Promise.allSettled([
-        loadCycleRows<DeliveryOrder>('delivery_orders', 'delivery_date', fromDate, toDate),
+      setIncompleteData(false)
+      // Upload history is independent of the list and must not block search.
+      setLatestUploadLog(null)
+      void Promise.resolve(supabase.from('reconciliation_upload_history').select('*')
+        .eq('period_start', selectedFrom).eq('period_end', selectedTo)
+        .order('uploaded_at', { ascending: false }).limit(1).maybeSingle()).then(result => {
+        if (requestId === loadSequenceRef.current && !result.error) setLatestUploadLog((result.data ?? null) as ReconciliationUploadLog | null)
+      }).catch(error => console.warn('Unable to load upload history', error))
+      const [snapshot, ridersRes] = await Promise.allSettled([
+        supabase.rpc('admin_reconciliation_cycle_snapshot_v1', { p_from: fromDate, p_to: toDate }),
         getRiders(),
-        loadCycleRows<InternalTrip>('internal_trips', 'trip_date', fromDate, toDate),
-        fetchAllRows<Attendance>({
-          table: 'attendance',
-          filters: [
+      ])
+      if (requestId !== loadSequenceRef.current || revisionAtStart !== decisionRevisionRef.current) return
+      if (ridersRes.status !== 'fulfilled' || !ridersRes.value.length) throw new Error('تعذر تحميل المندوبين')
+      setRiders(ridersRes.value)
+      const result = snapshot.status === 'fulfilled' && !snapshot.value.error ? snapshot.value.data : null
+      const data = Array.isArray(result) ? result[0] : result
+      if (!data?.success || !Array.isArray(data.orders) || !Array.isArray(data.trips) ||
+          !Array.isArray(data.attendance) || !Array.isArray(data.actions)) {
+        // Compatibility fallback; never treat a partial snapshot as a complete cycle.
+        const [ordersRows, tripRows, attendance, actions] = await Promise.all([
+          loadCycleRows<DeliveryOrder>('delivery_orders', 'delivery_date', fromDate, toDate),
+          loadCycleRows<InternalTrip>('internal_trips', 'trip_date', fromDate, toDate),
+          fetchAllRows<Attendance>({ table: 'attendance', filters: [
             { column: 'work_date', operator: 'gte', value: fromDate },
             { column: 'work_date', operator: 'lte', value: toDate },
-          ],
-          orderColumn: 'work_date',
-          ascending: false,
-        }),
-        fetchAllRows<any>({
-          table: 'rider_shift_actions',
-          filters: [
+          ], orderColumn: 'work_date', ascending: false }),
+          fetchAllRows<any>({ table: 'rider_shift_actions', filters: [
             { column: 'shift_date', operator: 'gte', value: fromDate },
             { column: 'shift_date', operator: 'lte', value: toDate },
-          ],
-          orderColumn: 'incident_at',
-          ascending: false,
-        }),
-        supabase
-          .from('reconciliation_upload_history')
-          .select('*')
-          .eq('period_start', selectedFrom)
-          .eq('period_end', selectedTo)
-          .order('uploaded_at', { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-      ])
-
-      // An old full-page result must never resurrect a just-approved order.
-      if (requestId !== loadSequenceRef.current || revisionAtStart !== decisionRevisionRef.current) return
-      setIncompleteData([ordersRes,ridersRes,tripsRes,attendanceRes,actionsRes].some(result => result.status === 'rejected'))
-      if (ordersRes.status === 'fulfilled') setOrders(ordersRes.value)
-      else { setOrders([]); toast.error('تعذر تحميل كل الأوردرات؛ لم نعرض أرقامًا قديمة. حدّث الصفحة.') }
-
-      if (ridersRes.status === 'fulfilled') setRiders(ridersRes.value)
-      else console.error('Failed to load reconciliation riders', ridersRes.reason)
-
-      if (tripsRes.status === 'fulfilled') setTrips(tripsRes.value)
-      else { setTrips([]); toast.error('تعذر تحميل المشاوير؛ لا تعتمد تقريرًا ناقصًا.') }
-
-      if (attendanceRes.status === 'fulfilled') setAttendanceRows(attendanceRes.value)
-      else console.error('Failed to load all reconciliation attendance', attendanceRes.reason)
-
-      if (actionsRes.status === 'fulfilled') setRiderActions(actionsRes.value)
-      else console.error('Failed to load all reconciliation actions', actionsRes.reason)
-
-      if (uploadLogRes.status === 'fulfilled' && !uploadLogRes.value.error) {
-        setLatestUploadLog((uploadLogRes.value.data ?? null) as ReconciliationUploadLog | null)
-      } else if (uploadLogRes.status === 'rejected') {
-        console.error('Failed to load latest reconciliation upload log', uploadLogRes.reason)
+          ], orderColumn: 'incident_at', ascending: false }),
+        ])
+        if (requestId !== loadSequenceRef.current || revisionAtStart !== decisionRevisionRef.current) return
+        setOrders(ordersRows); setTrips(tripRows); setAttendanceRows(attendance); setRiderActions(actions)
+      } else {
+        setOrders(data.orders as DeliveryOrder[]); setTrips(data.trips as InternalTrip[])
+        setAttendanceRows(data.attendance as Attendance[]); setRiderActions(data.actions)
       }
 
     } catch (error) {
       console.error(error)
-      setIncompleteData(true)
-      toast.error('فشل تحميل بيانات المطابقة')
+      if (requestId === loadSequenceRef.current) {
+        setIncompleteData(true); setOrders([]); setTrips([]); setAttendanceRows([]); setRiderActions([])
+        toast.error('فشل تحميل بيانات المطابقة')
+      }
     } finally {
       if (requestId === loadSequenceRef.current) setLoading(false)
     }
@@ -478,7 +468,7 @@ export default function Reconciliation() {
     return saved as DeliveryOrder
   }
 
-  const riderMap = new Map(riders.map(r => [r.id, r]))
+  const riderMap = useMemo(() => new Map(riders.map(r => [r.id, r])), [riders])
   const branchOptions = useMemo(() => {
     const branches = new Map<string, string>()
     const riderLookup = new Map(riders.map(rider => [rider.id, rider]))
@@ -502,7 +492,7 @@ export default function Reconciliation() {
     const counts = new Map<string, number>()
     orders.forEach(o => {
       const inv = normalizeOrderInvoice(o)
-      const branch = normalizeBranchName((o as any).branch_name || riders.find(r => r.id === o.rider_id)?.branch_name)
+      const branch = normalizeBranchName((o as any).branch_name || riderMap.get(o.rider_id)?.branch_name)
       if (inv && branch) {
         const key = systemInvoiceKey(inv, branch)
         counts.set(key, (counts.get(key) ?? 0) + 1)
@@ -511,19 +501,19 @@ export default function Reconciliation() {
     return new Set([...counts.entries()].filter(([, count]) => count > 1).map(([inv]) => inv))
   }, [orders, riders])
 
-  const orderDuplicateKey = (order: DeliveryOrder) => systemInvoiceKey(
+  const orderDuplicateKey = useCallback((order: DeliveryOrder) => systemInvoiceKey(
     normalizeOrderInvoice(order),
-    (order as any).branch_name || riders.find(r => r.id === order.rider_id)?.branch_name,
-  )
-  const isOrderDuplicate = (order: DeliveryOrder) => Boolean(
+    (order as any).branch_name || riderMap.get(order.rider_id)?.branch_name,
+  ), [riderMap])
+  const isOrderDuplicate = useCallback((order: DeliveryOrder) => Boolean(
     order.is_duplicate_invoice || duplicateInvoiceSet.has(orderDuplicateKey(order)),
-  )
+  ), [duplicateInvoiceSet, orderDuplicateKey])
 
   const duplicateGroups = useMemo(() => {
     const groups = new Map<string, DeliveryOrder[]>()
     orders.forEach(order => {
       const inv = normalizeOrderInvoice(order)
-      const branch = normalizeBranchName((order as any).branch_name || riders.find(r => r.id === order.rider_id)?.branch_name)
+      const branch = normalizeBranchName((order as any).branch_name || riderMap.get(order.rider_id)?.branch_name)
       if (!inv || !branch) return
       const key = systemInvoiceKey(inv, branch)
       const current = groups.get(key) || []
@@ -547,7 +537,17 @@ export default function Reconciliation() {
     String((order as any).final_count_status || '') === 'excluded_duplicate_already_counted'
   ).length
 
-  const filteredOrders = orders.filter(order => {
+  const searchIndex = useMemo(() => new Map(orders.map(order => {
+    const rider = riderMap.get(order.rider_id)
+    return [order.id, [normalizeOrderInvoice(order), order.customer_name_snapshot, (order as any).customer_name,
+      order.customer_phone_snapshot, (order as any).customer_phone, order.customer_code_snapshot,
+      (order as any).customer_code, (order as any).invoice_no, order.invoice_number, (order as any).order_no,
+      rider?.name, rider?.username, (order as any).rider_name, (order as any).driver_name,
+      (order as any).branch_name].map(normalizeReviewSearch)] as const
+  })), [orders, riderMap])
+  const matchesSearchQuery = useMemo(() => compileReviewSearch(searchTerm), [searchTerm])
+  const filteredOrders = useMemo(() => orders.filter(order => {
+    if (!matchesSearchQuery(searchIndex.get(order.id) || [])) return false
     if (isPreviousCycleResolved(order) && filter !== 'previous_cycle') return false
     const inv = normalizeOrderInvoice(order)
     const isFailed = order.status === 'failed'
@@ -582,25 +582,8 @@ export default function Reconciliation() {
       (filter === 'customer_mismatch' && String((order as any).bconnect_match_status) === 'matched_customer_name_mismatch' && !isDeleted) ||
       (filter === 'deleted' && isDeleted)
       || (filter === 'previous_cycle' && isPreviousCycleResolved(order))
-    const rider = riderMap.get(order.rider_id)
-    const haystack = [
-      inv,
-      order.customer_name_snapshot,
-      (order as any).customer_name,
-      order.customer_phone_snapshot,
-      (order as any).customer_phone,
-      (order as any).customer_code,
-      (order as any).invoice_no,
-      order.invoice_number,
-      (order as any).order_no,
-      rider?.name,
-      rider?.username,
-      (order as any).rider_name,
-      (order as any).driver_name,
-    ].map(v => String(v || ''))
-    const matchesSearch = !searchTerm.trim() || haystack.some(v => wildcardMatchText(v, searchTerm))
-    return matchesFilter && matchesSearch && matchesDrill
-  })
+    return matchesFilter && matchesDrill
+  }), [orders, filter, activeDrillFilters, isOrderDuplicate, searchIndex, matchesSearchQuery])
 
   const displayedOrders = useMemo(() => {
     const rows = [...filteredOrders]
@@ -637,8 +620,14 @@ export default function Reconciliation() {
     Boolean(normalizeOrderInvoice(order)) &&
     Boolean(normalizeBranchName((order as any).branch_name || riderMap.get(order.rider_id)?.branch_name))
 
-  const selectableIds = displayedOrders.filter(isBulkApprovalEligible).map(order => order.id)
-  const selectedEligibleIds = selectedOrderIds.filter(id => selectableIds.includes(id))
+  const pagination = pageBounds(displayedOrders.length, requestedPage, ORDER_PAGE_SIZE)
+  const visibleOrders = useMemo(() => displayedOrders.slice(pagination.start, pagination.end), [displayedOrders, pagination.start, pagination.end])
+  // Bulk selection remains across all filtered results, not just the visible page.
+  const selectableIds = useMemo(() => displayedOrders.filter(isBulkApprovalEligible).map(order => order.id), [displayedOrders, reviewedApprovalMode, isOrderDuplicate, riderMap])
+  const selectableIdSet = useMemo(() => new Set(selectableIds), [selectableIds])
+  const selectedEligibleIds = selectedOrderIds.filter(id => selectableIdSet.has(id))
+  const selectedEligibleIdSet = new Set(selectedEligibleIds)
+
 
   async function approveSelectedOrders() {
     if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل الاعتماد'); return }
@@ -687,7 +676,7 @@ export default function Reconciliation() {
     }
   }
 
-  function exportFilteredOrdersXlsx() {
+  async function exportFilteredOrdersXlsx() {
     if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     if (!filteredOrders.length) {
       toast.error('لا توجد أوردرات ظاهرة لتصديرها')
@@ -742,6 +731,8 @@ export default function Reconciliation() {
       }
     })
 
+    const XLSX = await import('xlsx').catch(() => null)
+    if (!XLSX) { toast.error('تعذر تحميل محرك Excel'); return }
     const worksheet = XLSX.utils.json_to_sheet(rows)
     worksheet['!cols'] = [
       { wch: 15 }, { wch: 14 }, { wch: 22 }, { wch: 20 }, { wch: 18 }, { wch: 16 },
@@ -775,6 +766,7 @@ export default function Reconciliation() {
 
   async function readImportFile(file: File): Promise<Record<string, unknown>[]> {
     const buffer = await file.arrayBuffer()
+    const XLSX = await import('xlsx')
     const workbook = XLSX.read(buffer, { type: 'array', cellDates: false })
     const sheet = workbook.Sheets[workbook.SheetNames[0]]
     const matrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '', raw: false })
@@ -1203,6 +1195,19 @@ export default function Reconciliation() {
     }
   }
 
+  async function openOrderDetails(order: DeliveryOrder) {
+    const seq = ++detailsRequestRef.current
+    setDetailsLoading(true)
+    try {
+      const { data, error } = await supabase.from('delivery_orders').select('*').eq('id', order.id).maybeSingle()
+      if (seq !== detailsRequestRef.current) return
+      if (error || !data) throw error || new Error('لم يتم العثور على الأوردر')
+      setDetailsOrder(data as DeliveryOrder)
+    } catch {
+      if (seq === detailsRequestRef.current) toast.error('تعذر تحميل تفاصيل الأوردر؛ حاول مرة أخرى')
+    } finally { if (seq === detailsRequestRef.current) setDetailsLoading(false) }
+  }
+
   function openEditOrder(order: DeliveryOrder) {
     setEditingOrder(order)
     setEditForm({
@@ -1546,11 +1551,12 @@ export default function Reconciliation() {
   }
 
   async function exportRiderCycleApprovalXlsx() {
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     try {
       const SX = await loadStyledXlsx().catch(error => {
         console.warn('Styled Excel unavailable, exporting a compatible workbook', error)
         toast.warning('التنسيق المتقدم غير متاح حاليًا؛ سيتم تصدير ملف Excel كامل بدون ألوان مخصصة')
-        return XLSX
+        return import('xlsx')
       })
       const activeSummary = buildRiderSummaryRows()
       const summaryByRider = new Map(activeSummary.map(row => [row.rider.id, row]))
@@ -1837,6 +1843,7 @@ export default function Reconciliation() {
   }
 
   function printMonthlyReport() {
+    if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
     const rowsByRider = buildRiderSummaryRows()
     const nowText = new Date().toLocaleString('ar-EG')
     const html = `
@@ -1873,15 +1880,14 @@ export default function Reconciliation() {
   }
 
 
-  if (loading) return <div className="min-h-screen bg-[#F3F7F8] p-8 text-center text-lg font-bold">جاري التحميل...</div>
-
-  const scopedOrders = orders.filter(order => {
+  const scopedOrders = useMemo(() => orders.filter(order => {
     if (isPreviousCycleResolved(order)) return false
     const rider = riderMap.get(order.rider_id)
     const branch = normalizeBranchName((order as any).branch_name || rider?.branch_name || '')
     return (selectedBranch === 'all' || branch === selectedBranch) &&
       (selectedRider === 'all' || order.rider_id === selectedRider)
-  })
+  }), [orders, riderMap, selectedBranch, selectedRider])
+  const { deletedTotal, previousCycleTotal, countedTotal, failedTotal, notFoundTotal, duplicateTotal, multiplierTotal, pendingTotal, riskTotal } = useMemo(() => {
   const activeOrders = scopedOrders.filter(o => orderDecisionState(o) !== 'deleted')
   const deletedTotal = scopedOrders.filter(o => orderDecisionState(o) === 'deleted').length
   const previousCycleTotal = orders.filter(o => isPreviousCycleResolved(o) &&
@@ -1894,10 +1900,14 @@ export default function Reconciliation() {
   const multiplierTotal = activeOrders.filter(o => (o.order_multiplier ?? 1) >= 1.5).length
   const pendingTotal = activeOrders.filter(o => orderDecisionState(o) === 'pending').length
   const riskTotal = scopedOrders.filter(o => ['failed','excluded','deleted'].includes(orderDecisionState(o)) || isOrderDuplicate(o)).length
-  const riderSummaryRows = buildRiderSummaryRows().filter(row =>
+  return { deletedTotal, previousCycleTotal, countedTotal, failedTotal, notFoundTotal, duplicateTotal, multiplierTotal, pendingTotal, riskTotal }
+  }, [scopedOrders, orders, selectedBranch, selectedRider, isOrderDuplicate])
+  const riderSummaryRows = useMemo(() => buildRiderSummaryRows().filter(row =>
     (selectedBranch === 'all' || normalizeBranchName(row.rider.branch_name || '') === selectedBranch) &&
     (selectedRider === 'all' || row.rider.id === selectedRider)
-  )
+  ), [orders, trips, riders, attendanceRows, riderActions, isOrderDuplicate, selectedBranch, selectedRider])
+
+  if (loading) return <div className="min-h-screen bg-[#F3F7F8] p-8 text-center text-lg font-bold">جاري التحميل...</div>
 
   function exportSummaryCsv() {
     if (incompleteData) { toast.error('البيانات غير مكتملة؛ حدّث الصفحة قبل التصدير'); return }
@@ -2193,7 +2203,7 @@ export default function Reconciliation() {
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold">
               <input type="checkbox" checked={selectableIds.length > 0 && selectedEligibleIds.length === selectableIds.length} onChange={event => setSelectedOrderIds(event.target.checked ? selectableIds : [])} disabled={bulkApproving || selectableIds.length === 0} />
-              {reviewedApprovalMode ? `تحديد الفواتير الظاهرة المؤهلة (${selectableIds.length})` : `تحديد المؤهل (${selectableIds.length})`}
+              {reviewedApprovalMode ? `تحديد كل نتائج البحث المؤهلة (${selectableIds.length})` : `تحديد كل النتائج المؤهلة (${selectableIds.length})`}
             </label>
             <button type="button" disabled={bulkApproving} aria-pressed={reviewedApprovalMode}
               onClick={() => { setSelectedOrderIds([]); setReviewedApprovalMode(value => !value) }}
@@ -2208,22 +2218,32 @@ export default function Reconciliation() {
               onClick={exportFilteredOrdersXlsx}
               disabled={filteredOrders.length === 0}
               className="flex items-center gap-2 rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-black text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-              title="تصدير نفس الأوردرات الظاهرة بعد تطبيق الفلتر والبحث"
+              title="تصدير كل الأوردرات بعد تطبيق الفلتر والبحث، وليس الصفحة فقط"
             >
-              <FileSpreadsheet size={18} /> تصدير الظاهر Excel ({filteredOrders.length})
+              <FileSpreadsheet size={18} /> تصدير كل النتائج Excel ({filteredOrders.length})
             </button>
             <div className="relative">
               <Search className="absolute right-3 top-3 text-slate-400" size={20} />
-              <input value={searchTerm} onChange={e => setSearchTerm(e.target.value)} placeholder="بحث برقم الفاتورة أو العميل أو الدليفري" className="dawaa-input pr-10" />
+              <input value={searchTerm} onChange={e => { setSearchTerm(e.target.value); setRequestedPage(0) }} placeholder="بحث برقم الفاتورة أو العميل أو الدليفري" className="dawaa-input pr-10" />
             </div>
           </div>
         </div>
 
+        {displayedOrders.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-white px-4 py-3 text-sm font-bold">
+            <span>عرض {pagination.start + 1}–{pagination.end} من {displayedOrders.length.toLocaleString('ar-EG')} نتيجة</span>
+            <div className="flex items-center gap-2">
+              <button type="button" disabled={pagination.page === 0} onClick={() => setRequestedPage(pagination.page - 1)} className="rounded-lg border px-3 py-2 disabled:opacity-40">السابق</button>
+              <span>صفحة {pagination.page + 1} من {pagination.pages}</span>
+              <button type="button" disabled={pagination.page + 1 >= pagination.pages} onClick={() => setRequestedPage(pagination.page + 1)} className="rounded-lg border px-3 py-2 disabled:opacity-40">التالي</button>
+            </div>
+          </div>
+        )}
         {displayedOrders.length === 0 ? (
           <div className="rounded-3xl border border-dashed p-8 text-center font-bold text-slate-500">مفيش نتائج</div>
         ) : (
           <div className="space-y-3">
-            {displayedOrders.map(order => {
+            {visibleOrders.map(order => {
               const rider = riderMap.get(order.rider_id)
               const inv = normalizeOrderInvoice(order)
               const decisionState = orderDecisionState(order)
@@ -2233,7 +2253,7 @@ export default function Reconciliation() {
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="flex-1">
                       <div className="mb-2 flex flex-wrap items-center gap-2">
-                        {isBulkApprovalEligible(order) && <label className="flex items-center gap-1 text-xs font-bold text-emerald-700"><input type="checkbox" checked={selectedEligibleIds.includes(order.id)} disabled={bulkApproving} onChange={event => setSelectedOrderIds(previous => event.target.checked ? [...new Set([...previous, order.id])] : previous.filter(id => id !== order.id))} /> تحديد</label>}
+                        {isBulkApprovalEligible(order) && <label className="flex items-center gap-1 text-xs font-bold text-emerald-700"><input type="checkbox" checked={selectedEligibleIdSet.has(order.id)} disabled={bulkApproving} onChange={event => setSelectedOrderIds(previous => event.target.checked ? [...new Set([...previous, order.id])] : previous.filter(id => id !== order.id))} /> تحديد</label>}
                         <span className="text-lg font-black">فاتورة {inv}</span>
                         <StatusPill state={decisionState} />
                         {(order.order_multiplier ?? 1) >= 1.5 && <span className="rounded-full bg-blue-100 px-2 py-1 text-xs font-black text-blue-700">{isCounted ? '×1.5 معتمد' : '×1.5 مراجعة'}</span>}
@@ -2281,7 +2301,7 @@ export default function Reconciliation() {
                     <div className="flex flex-wrap gap-2 sm:flex-col">
                       {decisionState !== 'deleted' ? (
                         <>
-                          <button onClick={() => setDetailsOrder(order)} className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 font-black text-white hover:bg-slate-800"><Eye size={18} /> عرض التفاصيل</button>
+                          <button onClick={() => void openOrderDetails(order)} disabled={detailsLoading} className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 font-black text-white hover:bg-slate-800"><Eye size={18} /> عرض التفاصيل</button>
                           <button onClick={() => openEditOrder(order)} className="flex items-center gap-2 rounded-xl bg-amber-100 px-4 py-2 font-black text-amber-800 hover:bg-amber-200"><Pencil size={18} /> تعديل البيانات</button>
                           {!isCounted && order.status === 'delivered' && !isPreviousCycleResolved(order) && <button onClick={() => handleManualMatch(order.id)} disabled={bulkApproving || uploading} className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 font-black text-white hover:bg-emerald-600 disabled:opacity-40"><CheckCircle2 size={18} /> {decisionState === 'excluded' ? 'إعادة اعتماد بعد مراجعة' : 'اعتماد يدوي'}</button>}
                           {decisionState !== 'excluded' && decisionState !== 'failed' && !isPreviousCycleResolved(order) && <button onClick={() => handleMarkNotFound(order.id)} disabled={bulkApproving || uploading} className="flex items-center gap-2 rounded-xl bg-rose-100 px-4 py-2 font-black text-rose-700 hover:bg-rose-200 disabled:opacity-40"><XCircle size={18} /> استبعاد</button>}
@@ -2290,7 +2310,7 @@ export default function Reconciliation() {
                         </>
                       ) : (
                         <>
-                          <button onClick={() => setDetailsOrder(order)} className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 font-black text-white hover:bg-slate-800"><Eye size={18} /> عرض التفاصيل</button>
+                          <button onClick={() => void openOrderDetails(order)} disabled={detailsLoading} className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 font-black text-white hover:bg-slate-800"><Eye size={18} /> عرض التفاصيل</button>
                           <button onClick={() => handleRestore(order)} className="flex items-center gap-2 rounded-xl bg-emerald-100 px-4 py-2 font-black text-emerald-700 hover:bg-emerald-200"><RotateCcw size={18} /> استعادة</button>
                         </>
                       )}
@@ -2301,6 +2321,12 @@ export default function Reconciliation() {
             })}
           </div>
         )}
+
+        {pagination.pages > 1 && <div className="flex items-center justify-center gap-3 rounded-2xl bg-white p-3 font-bold">
+          <button type="button" disabled={pagination.page === 0} onClick={() => setRequestedPage(pagination.page - 1)} className="rounded-lg border px-3 py-2 disabled:opacity-40">السابق</button>
+          <span>صفحة {pagination.page + 1} من {pagination.pages}</span>
+          <button type="button" disabled={pagination.page + 1 >= pagination.pages} onClick={() => setRequestedPage(pagination.page + 1)} className="rounded-lg border px-3 py-2 disabled:opacity-40">التالي</button>
+        </div>}
 
         {missingFromRiders.length > 0 && (
           <div className="rounded-3xl bg-white p-5 shadow-sm">

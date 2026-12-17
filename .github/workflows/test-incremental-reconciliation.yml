@@ -38,8 +38,9 @@ jobs:
       # immutable batch snapshots and confirmation guards. The old one-shot patch
       # scripts target pre-migration text and must not rewrite current source in CI.
       - name: Verify committed reconciliation contract and approval safety
-        run: pnpm exec node --test tests/incrementalReconciliationContract.test.mjs tests/adminDecisionSafety.test.mjs
+        run: pnpm exec node --test tests/incrementalReconciliationContract.test.mjs tests/reconciliationSearch.test.mjs tests/adminDecisionSafety.test.mjs
       - name: Typecheck committed source
         run: pnpm exec tsc --noEmit --pretty false
       - name: Build committed source
         run: pnpm exec vite build
+
