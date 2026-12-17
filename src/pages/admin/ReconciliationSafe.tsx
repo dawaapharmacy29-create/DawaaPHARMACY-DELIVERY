@@ -1,5 +1,4 @@
 import { useRef, type FormEvent } from 'react'
-import * as XLSX from 'xlsx'
 import { toast } from 'sonner'
 import Reconciliation from './Reconciliation'
 import { supabase } from '../../lib/supabase'
@@ -231,6 +230,7 @@ function questionWordLengths(value: unknown): number[] {
 
 async function normalizeGarbledBConnectFile(file: File): Promise<{ file: File; repaired: boolean }> {
   const buffer = await file.arrayBuffer()
+  const XLSX = await import('xlsx')
   const workbook = XLSX.read(buffer, { type: 'array', cellDates: false })
   const sheetName = workbook.SheetNames[0]
   const sheet = workbook.Sheets[sheetName]
@@ -388,3 +388,4 @@ export default function ReconciliationSafe() {
     </div>
   )
 }
+
