@@ -20,9 +20,14 @@ export function preserveHumanDecision(order: {
   count_exclusion_reason?: string | null
   bconnect_match_status?: string | null
   duplicate_review_status?: string | null
+  approval_status?: string | null
+  final_count_status?: string | null
+  needs_review?: boolean | null
 }): boolean {
   return isConfirmedAdminExclusion(order) || order.bconnect_match_status === 'manually_approved' ||
-    ['approved', 'rejected'].includes(String(order.duplicate_review_status || ''))
+    ['approved', 'rejected'].includes(String(order.duplicate_review_status || '')) ||
+    (order.approval_status === 'approved' && String(order.final_count_status || '').startsWith('counted') && !order.needs_review) ||
+    order.final_count_status === 'excluded_prior_cycle_counted'
 }
 
 export function classifyMissingSystemInvoice(): ReconciliationDecision {
@@ -151,3 +156,4 @@ export function selectVerifiedSystemInvoice<T extends InvoiceEvidence>(
   )
   return proven.length === 1 ? proven[0].candidate : null
 }
+

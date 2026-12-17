@@ -23,7 +23,7 @@ test('approval flows require returned DB rows and never retry an ambiguous write
   const riderActions = read('../src/pages/admin/RiderActions.tsx')
   const reconciliation = read('../src/pages/admin/ReconciliationSafe.tsx')
   assert.match(trips, /\.eq\('status',previousStatus\)/)
-  assert.match(trips, /confirmedTripDecisions\(data,ids,status\)/)
+  assert.match(trips, /confirmedEffective\(data,ids,status\)/)
   assert.match(trips, /const committed=await confirmedTripRows\(ids,status\)/)
   assert.match(trips, /if\(confirmed.length!==1\)throw/)
   assert.match(riderActions, /\.eq\('review_status', 'pending_general_manager'\)/)
@@ -54,3 +54,4 @@ test('invoice approval actions update one confirmed record without refreshing th
   assert.doesNotMatch(page, /toast\.success\('تم حذف الأوردر من الحساب مع حفظ البيان'\)\s*await loadAll\(\)/)
   assert.doesNotMatch(page, /toast\.success\('تم تحويل الأوردر للمندوب الجديد'\)\s*await loadAll\(\)/)
 })
+
