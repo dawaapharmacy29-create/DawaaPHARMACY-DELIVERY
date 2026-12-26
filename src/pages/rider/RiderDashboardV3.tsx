@@ -5,7 +5,7 @@ import RiderOperatingDashboard, { type RiderCycleSummary } from '../../component
 import RiderQuickOrderForm from '../../components/rider/RiderQuickOrderForm'
 import RiderTripForm from '../../components/rider/RiderTripForm'
 import { supabase } from '../../lib/supabase'
-import { getRiderSession, logout } from '../../lib/auth'
+import { clearRiderSession, getRiderSession, logout } from '../../lib/auth'
 import { formatDateTime } from '../../lib/helpers'
 import { offlineQueueCount } from '../../lib/offlineQueue'
 import { readRiderDeviceSnapshot, type RiderDeviceSnapshot } from '../../lib/riderDeviceSnapshot'
@@ -142,7 +142,12 @@ export default function RiderDashboardV3() {
       const { data, error } = await supabase.rpc('rider_get_operating_dashboard_fast', { p_token: token })
       const result = getRpcResult<any>(data)
       if (error || !result?.success) {
-        if (['expired_session', 'invalid_token', 'inactive_account', 'rider_inactive'].includes(String(result?.error || ''))) return navigate('/rider-login', { replace: true })
+        if (['expired_session', 'session_expired_or_revoked', 'invalid_token', 'inactive_account', 'account_inactive', 'rider_inactive'].includes(String(result?.error || ''))) {
+          if (getStoredRiderToken() !== token) return
+          clearRiderSession()
+          toast.error(result.error.includes('inactive') ? 'الحساب أو ملف الدليفري موقوف. تواصل مع الإدارة.' : 'انتهت جلسة الدخول. سجّل الدخول من جديد.')
+          return navigate('/rider-login', { replace: true })
+        }
         throw new Error(error?.message || result?.message || result?.error || 'تعذر تحميل وضع التشغيل')
       }
       applyFastPayload(result)
@@ -286,7 +291,7 @@ export default function RiderDashboardV3() {
   async function handleLogout() { await logout(); navigate('/rider-login', { replace: true }) }
 
   if (loading && !rider) return <LoadingScreen />
-  if (!rider) return <div className="flex min-h-screen items-center justify-center bg-[#F3F7F8] p-4" dir="rtl"><div className="w-full max-w-sm rounded-3xl bg-white p-8 text-center shadow-xl"><img src="/logo.png" className="mx-auto mb-4 h-20 w-20 rounded-2xl object-contain" alt="دواء" /><p className="text-xl font-black text-red-700">جلسة الدخول غير مكتملة</p><button onClick={() => navigate('/rider-login', { replace: true })} className="mt-6 w-full rounded-2xl bg-[#008E92] py-3 font-black text-white">تسجيل الدخول</button></div></div>
+  if (!rider) return <div className="flex min-h-screen items-center justify-center bg-[#F3F7F8] p-4" dir="rtl"><div className="w-full max-w-sm rounded-3xl bg-white p-8 text-center shadow-xl"><img src="/logo.png" className="mx-auto mb-4 h-20 w-20 rounded-2xl object-contain" alt="دواء" /><p className="text-xl font-black text-red-700">تعذر تحميل بيانات الدليفري</p><button onClick={() => void loadDashboard(false, true)} className="mt-5 w-full rounded-2xl border py-3 font-bold">إعادة المحاولة</button><button onClick={() => { clearRiderSession(); navigate('/rider-login', { replace: true }) }} className="mt-6 w-full rounded-2xl bg-[#008E92] py-3 font-black text-white">تسجيل الدخول</button></div></div>
 
   return <>
     <RiderOperatingDashboard

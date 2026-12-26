@@ -4,32 +4,14 @@ import { Eye, EyeOff, AlertCircle, User, Lock } from 'lucide-react'
 import { clearRiderSession, getUserProfile, loginUnified, loginWithPin, resolveAdminLogin, setRiderSession } from '../lib/auth'
 import { supabase } from '../lib/supabase'
 import { toast } from 'sonner'
+import { pinInput, normalizePin, friendlyRiderError } from '../lib/riderPin'
+import { isManagerRole } from '../lib/permissions'
 import PwaInstallPrompt from '../components/PwaInstallPrompt'
 
 function normalizeUsername(value: string) {
   const trimmed = value.trim()
   // الأسماء العربية كما هي — اللاتينية → uppercase
   return /[\u0600-\u06FF]/.test(trimmed) ? trimmed : trimmed.toUpperCase()
-}
-
-function normalizePin(value: string) {
-  return value.trim()
-}
-
-function friendlyRiderError(result: any) {
-  const errMap: Record<string, string> = {
-    username_not_found: 'اسم المستخدم غير موجود أو الحساب غير نشط',
-    account_not_found: 'الحساب مش مفعّل. كلم الإدارة.',
-    wrong_pin: 'PIN غير صحيح',
-    account_locked: 'الحساب متقفل مؤقتًا بعد محاولات كتير. حاول بعد شوية.',
-    pin_disabled: 'PIN غير مفعّل لهذا الحساب. كلم الإدارة.',
-    account_inactive: 'الحساب غير نشط. كلم الإدارة.',
-    device_not_approved: 'هذا الحساب مربوط بجهاز آخر. برجاء التواصل مع الإدارة لاعتماد الجهاز الجديد.',
-  }
-  const rawErr = result?.error || ''
-  return rawErr && errMap[rawErr]
-    ? errMap[rawErr]
-    : (result?.message || result?.error || 'اسم المستخدم أو كلمة السر مش صح')
 }
 
 export default function Login() {
@@ -40,7 +22,7 @@ export default function Login() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
-  // Admins can use email/password or a short alias like: dr.moaz / 9493.
+  // Admins can use an email or a configured login alias.
   // Riders use username/PIN from rider_accounts.
   const adminEmail = resolveAdminLogin(username)
   const looksLikeAdmin = !!adminEmail
@@ -49,8 +31,8 @@ export default function Login() {
     const riderUsername = normalizeUsername(username)
     const pin = normalizePin(password)
 
-    if (pin.length < 4) {
-      setError('الـ PIN لازم يكون 4 أرقام على الأقل')
+    if (!/^\d{4,8}$/.test(pin)) {
+      setError('اكتب الرقم السري من ٤ إلى ٨ أرقام')
       return
     }
 
@@ -70,7 +52,7 @@ export default function Login() {
     }
 
     const role = result.role || 'rider'
-    const isManagerRole = ['branch_manager', 'operations_manager', 'branches_manager', 'admin', 'general_manager', 'shift_manager'].includes(role)
+    const manager = isManagerRole(role)
 
     setRiderSession({
       account_id: result.account_id,
@@ -85,7 +67,7 @@ export default function Login() {
     })
 
     toast.success(`أهلاً ${result.rider_name || (result as any).display_name || riderUsername} 👋`)
-    navigate(isManagerRole ? (role === 'branch_manager' ? '/admin/branch' : '/admin') : '/rider', { replace: true })
+    navigate(manager ? (role === 'branch_manager' ? '/admin/branch' : '/admin') : '/rider', { replace: true })
   }
 
   const handleManagerPinLogin = async () => {
@@ -172,11 +154,7 @@ export default function Login() {
         } else {
           await handleAdminLogin()
         }
-      } else if (shouldTryPinFirst) {
-        // أرقام فقط = PIN → Rider login
-        await handleRiderLogin()
       } else {
-        // باقي الحالات = rider username/password-like fallback
         await handleRiderLogin()
       }
     } catch (err: any) {
@@ -214,7 +192,7 @@ export default function Login() {
               </p>
             </div>
             <div className="rounded-3xl bg-white/10 p-4 text-sm text-teal-50">
-              الدليفري: اكتب username والـ PIN.<br />
+              الدليفري يدخل باسم الدخول والرقم السري من الإدارة.<br />
               الإدارة: اكتب dr.moaz والـ PIN أو الإيميل وكلمة السر.
             </div>
           </div>
@@ -227,14 +205,14 @@ export default function Login() {
                 {looksLikeAdmin ? 'دخول الإدارة' : 'دخول الدليفري'}
               </h2>
               <p className="mt-2 font-bold text-slate-500">
-                {looksLikeAdmin ? 'اكتب dr.moaz أو د معاذ والـ PIN أو الإيميل وكلمة السر' : 'اكتب username والـ PIN'}
+                {looksLikeAdmin ? 'اكتب dr.moaz أو د معاذ والـ PIN أو الإيميل وكلمة السر' : 'اكتب اسم الدخول والرقم السري اللي استلمته من الإدارة'}
               </p>
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-5">
               <div>
                 <label className="dawaa-label">
-                  {looksLikeAdmin ? 'البريد الإلكتروني / اسم الإدارة' : 'Username'}
+                  {looksLikeAdmin ? 'البريد الإلكتروني / اسم الإدارة' : 'اسم الدخول'}
                 </label>
                 <div className="relative">
                   <User size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -253,7 +231,7 @@ export default function Login() {
 
               <div>
                 <label className="dawaa-label">
-                  {looksLikeAdmin ? 'PIN أو كلمة السر' : 'PIN (4-6 أرقام)'}
+                  {looksLikeAdmin ? 'PIN أو كلمة السر' : 'الرقم السري (٤ إلى ٨ أرقام)'}
                 </label>
                 <div className="relative">
                   <Lock size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -261,7 +239,7 @@ export default function Login() {
                     type={showPwd ? 'text' : 'password'}
                     value={password}
                     onChange={e => {
-                      const next = looksLikeAdmin ? e.target.value : e.target.value.replace(/\D/g, '').slice(0, 6)
+                      const next = looksLikeAdmin ? e.target.value : pinInput(e.target.value)
                       setPassword(next)
                       setError('')
                     }}
@@ -269,7 +247,7 @@ export default function Login() {
                     placeholder={looksLikeAdmin ? '••••••' : '••••'}
                     disabled={loading}
                     inputMode={looksLikeAdmin ? 'text' : 'numeric'}
-                    maxLength={looksLikeAdmin ? undefined : 6}
+                    autoComplete="current-password"
                   />
                   <button type="button" onClick={() => setShowPwd(!showPwd)}
                     className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
@@ -297,7 +275,7 @@ export default function Login() {
             </form>
 
             <p className="mt-6 text-center text-xs font-bold text-slate-400">
-              الدليفري يدخل بالـ username والـ PIN. الإدارة تدخل بـ dr.moaz أو د معاذ أو الإيميل وكلمة السر.
+              الدليفري يدخل بالرقم السري من الإدارة من غير تغيير. الإدارة تدخل بـ dr.moaz أو د معاذ أو الإيميل وكلمة السر.
             </p>
           </div>
         </div>
