@@ -5,7 +5,10 @@ import {
   Users, UserCheck, UserX, LockKeyhole
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { useLocation } from 'react-router-dom'
 import { supabase } from '../../lib/supabase'
+import { getRiderSession } from '../../lib/auth'
+import { pinInput } from '../../lib/riderPin'
 import Modal from '../../components/Modal'
 import { CANONICAL_BRANCHES, canonicalBranchName } from '../../lib/branchUtils'
 import TeamAdminTabs from '../../components/TeamAdminTabs'
@@ -58,7 +61,9 @@ function roleTone(role?: string | null) {
 }
 
 function generatePIN() {
-  return String(Math.floor(1000 + Math.random() * 9000))
+  const value = new Uint16Array(1)
+  do { crypto.getRandomValues(value) } while (value[0] >= 63000)
+  return String(1000 + value[0] % 9000)
 }
 
 function generateUsername(name: string) {
@@ -104,6 +109,8 @@ export default function RiderAccounts() {
   const [saving, setSaving] = useState(false)
   const [bulkLoading, setBulkLoading] = useState(false)
 
+  const location = useLocation()
+  const [focusRider, setFocusRider] = useState<string | null>(location.state?.focusRider || null)
   const [search, setSearch] = useState('')
   const [filterBranch, setFilterBranch] = useState('all')
   const [filterRole, setFilterRole] = useState('all')
@@ -111,7 +118,7 @@ export default function RiderAccounts() {
   const [showPins, setShowPins] = useState(false)
   const [generatedPins, setGeneratedPins] = useState<Record<string, string>>({})
 
-  const [modalType, setModalType] = useState<'create_staff' | 'create_for_row' | 'edit' | 'reset_pin' | 'status' | null>(null)
+  const [modalType, setModalType] = useState<'create_rider' | 'create_staff' | 'create_for_row' | 'edit' | 'reset_pin' | 'status' | null>(null)
   const [selected, setSelected] = useState<StaffAccountRow | null>(null)
   const [formName, setFormName] = useState('')
   const [formUsername, setFormUsername] = useState('')
@@ -155,25 +162,25 @@ export default function RiderAccounts() {
     }
   }
 
-  function openCreateStaff() {
+  function openCreateStaff(rider = false) {
     setSelected(null)
     setFormName('')
     setFormUsername('')
-    setFormRole('branch_manager')
+    setFormRole(rider ? 'rider' : 'branch_manager')
     setFormBranchId('')
     setFormPin(generatePIN())
     setFormStatus('active')
-    setModalType('create_staff')
+    setModalType(rider ? 'create_rider' : 'create_staff')
   }
 
   function openCreateForRow(row: StaffAccountRow) {
     setSelected(row)
     setFormName(row.person_name)
-    setFormUsername(generateUsername(row.person_name))
+    setFormUsername(row.username || generateUsername(row.person_name))
     setFormRole(row.role || 'rider')
     setFormBranchId(row.branch_id || '')
     setFormPin(generatePIN())
-    setFormStatus('active')
+    setFormStatus(row.rider_status === 'active' ? 'active' : 'inactive')
     setModalType('create_for_row')
   }
 
@@ -189,44 +196,55 @@ export default function RiderAccounts() {
   }
 
   function openResetPin(row: StaffAccountRow) {
-    setSelected(row)
+    openEdit(row)
     setFormPin(generatePIN())
     setModalType('reset_pin')
   }
 
+  function isEnabled(row: StaffAccountRow) {
+    return row.account_status === 'active' && (row.role !== 'rider' || (row.rider_status === 'active' && row.pin_enabled))
+  }
+
   function openStatus(row: StaffAccountRow) {
-    setSelected(row)
-    setFormStatus(row.account_status === 'active' ? 'inactive' : 'active')
+    openEdit(row)
+    setFormStatus(isEnabled(row) ? 'inactive' : 'active')
     setModalType('status')
   }
 
   async function saveAccount(options?: { resetOnly?: boolean; statusOnly?: boolean }) {
-    const pin = formPin.replace(/\D/g, '').slice(0, 4)
-    if (!options?.statusOnly && !options?.resetOnly && !formUsername.trim()) {
-      toast.error('اسم الدخول مطلوب')
-      return
+    if (saving || bulkLoading) return
+    const action = options?.statusOnly ? (formStatus === 'active' ? 'activate' : 'deactivate')
+      : options?.resetOnly ? 'reset' : selected?.account_id ? 'edit' : 'create'
+    const scoped = !!(options?.statusOnly || options?.resetOnly)
+    const pin = options?.statusOnly ? '' : pinInput(formPin)
+    const role = scoped ? selected?.role || 'rider' : formRole
+    const username = scoped ? selected?.username || '' : formUsername.trim()
+    const displayName = scoped ? selected?.display_name || selected?.person_name : formName.trim() || selected?.person_name
+    if (!username) return void toast.error('اسم الدخول مطلوب')
+    if ((pin || action === 'create' || action === 'reset') && pin.length !== 4) {
+      return void toast.error('اكتب الرقم السري من ٤ أرقام بالضبط')
     }
-    if ((pin || options?.resetOnly) && pin.length !== 4) {
-      toast.error('PIN يجب أن يكون 4 أرقام بالضبط')
-      return
+    if (modalType === 'create_rider' && (!displayName || !formBranchId)) {
+      return void toast.error('اكتب اسم الدليفري واختر الفرع')
     }
-
-    const accountId = selected?.account_id || null
-    const riderId = selected?.rider_id || null
-    const displayName = formName.trim() || selected?.person_name || formUsername.trim()
+    if (role === 'rider' && !selected?.rider_id && modalType !== 'create_rider') {
+      return void toast.error('استخدم إضافة دليفري جديد أو اختر ملف الدليفري من الجدول')
+    }
 
     setSaving(true)
     try {
       const { data, error } = await supabase.rpc('admin_save_staff_account', {
-        p_account_id: accountId,
-        p_rider_id: riderId,
-        p_display_name: displayName,
-        p_username: options?.resetOnly || options?.statusOnly ? (selected?.username || formUsername || displayName) : formUsername.trim(),
-        p_role: options?.resetOnly || options?.statusOnly ? (selected?.role || formRole || 'rider') : formRole,
-        p_branch_id: formBranchId || selected?.branch_id || null,
+        p_action: action,
+        p_admin_token: getRiderSession().session_token,
+        p_account_id: selected?.account_id || null,
+        p_rider_id: selected?.rider_id || null,
+        p_display_name: displayName || username,
+        p_username: username,
+        p_role: role,
+        p_branch_id: scoped ? selected?.branch_id || null : formBranchId || null,
         p_new_pin: pin || null,
-        p_status: options?.statusOnly ? formStatus : (formStatus || 'active'),
-        p_force_change: !!pin,
+        p_status: options?.resetOnly ? selected?.account_status : formStatus,
+        p_force_change: role !== 'rider' && !!pin,
         p_reason: options?.resetOnly ? 'إعادة تعيين PIN من صفحة كل الحسابات'
           : options?.statusOnly ? 'تعديل حالة الحساب من صفحة كل الحسابات'
           : 'حفظ حساب من صفحة كل الحسابات',
@@ -234,17 +252,27 @@ export default function RiderAccounts() {
 
       if (error) throw error
       const result: any = Array.isArray(data) ? data[0] : data
-      if (result?.success === false) throw new Error(result?.message || result?.error || 'فشل حفظ الحساب')
+      if (result?.success !== true || !result.account_id || (role === 'rider' && !result.rider_id) ||
+          (pin && !result.pin_changed)) throw new Error(result?.message || 'لم يتم تأكيد حفظ الحساب. حدّث الصفحة وراجع البيانات.')
 
       if (pin && result?.account_id) {
         setGeneratedPins(prev => ({ ...prev, [String(result.account_id)]: pin }))
         if (selected?.rider_id) setGeneratedPins(prev => ({ ...prev, [String(selected.rider_id)]: pin }))
       }
 
-      toast.success(pin ? `تم الحفظ بنجاح — PIN الجديد: ${pin}` : 'تم حفظ الحساب بنجاح')
+      toast.success(action === 'activate' ? 'تم تفعيل الحساب بنفس الرقم السري'
+        : action === 'deactivate' ? 'تم إيقاف الحساب'
+        : pin ? 'تم الحفظ. استخدم إظهار الأرقام الجديدة لمراجعة الرقم السري.' : 'تم حفظ الحساب بنجاح')
       setModalType(null)
       setSelected(null)
       setFormPin('')
+      if (modalType === 'create_rider') {
+        setSearch('')
+        setFilterRole('all')
+        setFilterBranch('all')
+        setFilterStatus('all')
+        setFocusRider(result.rider_id)
+      }
       await loadAll()
     } catch (e: any) {
       console.error(e)
@@ -254,8 +282,12 @@ export default function RiderAccounts() {
     }
   }
 
+  function canBulkCreate(row: StaffAccountRow) {
+    return row.account_scope === 'rider' && !!row.rider_id && row.rider_status === 'active' && !row.account_id
+  }
+
   async function bulkCreateRiderAccounts() {
-    const missing = filtered.filter(r => r.account_scope === 'rider' && !r.account_id)
+    const missing = filtered.filter(canBulkCreate)
     if (!missing.length) {
       toast.info('كل الدليفري الظاهرين لديهم حسابات')
       return
@@ -263,12 +295,15 @@ export default function RiderAccounts() {
 
     setBulkLoading(true)
     let done = 0
+    let firstFailure = ''
     const pins: Record<string, string> = {}
 
     for (const row of missing) {
       const pin = generatePIN()
       try {
         const { data, error } = await supabase.rpc('admin_save_staff_account', {
+          p_action: 'create',
+          p_admin_token: getRiderSession().session_token,
           p_account_id: null,
           p_rider_id: row.rider_id,
           p_display_name: row.person_name,
@@ -277,33 +312,36 @@ export default function RiderAccounts() {
           p_branch_id: row.branch_id || null,
           p_new_pin: pin,
           p_status: 'active',
-          p_force_change: true,
+          p_force_change: false,
           p_reason: 'إنشاء حسابات دليفري تلقائي من صفحة كل الحسابات',
         })
         if (error) throw error
         const result: any = Array.isArray(data) ? data[0] : data
-        if (result?.success === false) throw new Error(result?.message || 'failed')
+        if (result?.success !== true || !result.account_id || result.rider_id !== row.rider_id || !result.pin_changed) {
+          throw new Error(result?.message || 'لم يتم تأكيد إنشاء الحساب')
+        }
         if (result?.account_id) pins[String(result.account_id)] = pin
         if (row.rider_id) pins[String(row.rider_id)] = pin
         done++
       } catch (e) {
-        console.error('skip', row.person_name, e)
+        if (!firstFailure) firstFailure = row.person_name + ' — ' + (e instanceof Error ? e.message : 'تعذر الحفظ')
       }
     }
 
     setGeneratedPins(prev => ({ ...prev, ...pins }))
     setBulkLoading(false)
-    toast.success(`تم إنشاء ${done} حساب دليفري`)
+    if (done) toast.success(`تم إنشاء ${done} حساب دليفري`)
+    if (firstFailure) toast.error(`لم يتم إنشاء ${missing.length - done} حساب. ${firstFailure}`)
     await loadAll()
   }
 
   const filtered = useMemo(() => rows.filter(r => {
+    if (focusRider && r.rider_id !== focusRider) return false
     const role = r.role || 'rider'
-    const status = r.account_status || 'no_account'
     if (filterBranch !== 'all' && r.branch_id !== filterBranch && canonicalBranchName(r.branch_name) !== filterBranch) return false
     if (filterRole !== 'all' && role !== filterRole) return false
-    if (filterStatus === 'active' && status !== 'active') return false
-    if (filterStatus === 'inactive' && status === 'active') return false
+    if (filterStatus === 'active' && !isEnabled(r)) return false
+    if (filterStatus === 'inactive' && isEnabled(r)) return false
     if (filterStatus === 'no_account' && r.account_id) return false
     if (filterStatus === 'locked' && !r.locked_until) return false
     if (search.trim()) {
@@ -319,7 +357,7 @@ export default function RiderAccounts() {
       if (!haystack.includes(s)) return false
     }
     return true
-  }), [rows, search, filterBranch, filterRole, filterStatus])
+  }), [rows, search, filterBranch, filterRole, filterStatus, focusRider])
 
   const stats = {
     totalPeople: rows.length,
@@ -327,7 +365,7 @@ export default function RiderAccounts() {
     managers: rows.filter(r => ['admin','general_manager','operations_manager','branches_manager','branch_manager','shift_manager'].includes(String(r.role || ''))).length,
     riders: rows.filter(r => r.account_scope === 'rider').length,
     noAccount: rows.filter(r => !r.account_id).length,
-    active: rows.filter(r => r.account_status === 'active').length,
+    active: rows.filter(isEnabled).length,
   }
 
   function exportAccounts() {
@@ -336,10 +374,10 @@ export default function RiderAccounts() {
       Username: r.username || '',
       الدور: roleLabel(r.role),
       الفرع: r.branch_name || '',
-      الحالة: r.account_status || 'بدون حساب',
+      الحالة: !r.account_id ? 'بدون حساب' : isEnabled(r) ? 'نشط' : 'غير نشط',
       نوع_الحساب: r.account_scope === 'rider' ? 'دليفري' : 'إدارة/موظف',
       آخر_دخول: formatDateTime(r.last_login_at),
-      PIN_جديد_ظاهر_مرة_واحدة: generatedPins[String(r.account_id || r.rider_id || r.row_id)] || '',
+      ...(showPins ? { الرقم_السري_الجديد: generatedPins[String(r.account_id || r.rider_id || r.row_id)] || '' } : {}),
     })))
   }
 
@@ -376,15 +414,23 @@ export default function RiderAccounts() {
         </section>
 
         <section className="rounded-3xl border border-amber-200 bg-amber-50 p-3 text-xs font-bold leading-6 text-amber-800">
-          ملاحظة أمنية: لا يمكن عرض PIN الحالي بعد تشفيره. يظهر PIN الجديد مرة واحدة فقط بعد الإنشاء أو إعادة التعيين.
+          الدليفري يدخل مباشرة باسم الدخول والرقم السري من غير ما يغيّره. التفعيل بيحافظ على الرقم الحالي. الأرقام الجديدة متاحة لحد ما تخرج من الصفحة، وبتدخل في التصدير لما تختار إظهارها.
         </section>
 
+        {focusRider && (
+          <button onClick={() => setFocusRider(null)} className="rounded-xl bg-teal-50 px-4 py-2 text-sm font-bold text-teal-800">
+            عرض كل الحسابات
+          </button>
+        )}
         <section className="flex flex-wrap gap-2">
-          <button onClick={openCreateStaff} className="flex items-center gap-2 rounded-xl bg-[#008E92] px-4 py-2 text-sm font-black text-white hover:bg-[#05777B]">
+          <button onClick={() => openCreateStaff(true)} className="flex items-center gap-2 rounded-xl bg-[#061827] px-4 py-2 text-sm font-black text-white">
+            <UserPlus size={14} /> إضافة دليفري جديد
+          </button>
+          <button onClick={() => openCreateStaff()} className="flex items-center gap-2 rounded-xl bg-[#008E92] px-4 py-2 text-sm font-black text-white hover:bg-[#05777B]">
             <UserPlus size={14} />
             إضافة حساب مدير/موظف
           </button>
-          <button onClick={() => void bulkCreateRiderAccounts()} disabled={bulkLoading || filtered.filter(r => r.account_scope === 'rider' && !r.account_id).length === 0}
+          <button onClick={() => void bulkCreateRiderAccounts()} disabled={bulkLoading || !filtered.some(canBulkCreate)}
             className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-black text-emerald-700 disabled:opacity-50">
             <UserPlus size={14} />
             {bulkLoading ? 'جاري الإنشاء...' : 'إنشاء حسابات الدليفري الناقصة'}
@@ -395,14 +441,14 @@ export default function RiderAccounts() {
           </button>
           <button onClick={() => setShowPins(!showPins)} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-600">
             {showPins ? <EyeOff size={14} /> : <Eye size={14} />}
-            {showPins ? 'إخفاء PINs الجديدة' : 'إظهار PINs الجديدة'}
+            {showPins ? 'إخفاء الأرقام الجديدة' : 'إظهار الأرقام الجديدة'}
           </button>
         </section>
 
         <section className="grid gap-2 lg:grid-cols-4">
           <div className="relative lg:col-span-1">
             <Search size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="بحث بالاسم أو username أو الدور..." className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-8 pl-3 text-sm focus:border-[#008E92] focus:outline-none" />
+            <input value={search} onChange={e => { setFocusRider(null); setSearch(e.target.value) }} placeholder="بحث بالاسم أو username أو الدور..." className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-8 pl-3 text-sm focus:border-[#008E92] focus:outline-none" />
           </div>
           <select value={filterBranch} onChange={e => setFilterBranch(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold">
             <option value="all">كل الفروع</option>
@@ -461,7 +507,7 @@ export default function RiderAccounts() {
                         <td className="px-4 py-3 text-center">
                           {!r.account_id ? (
                             <span className="rounded-full bg-amber-100 px-2 py-1 text-xs font-black text-amber-700">بدون حساب</span>
-                          ) : r.account_status === 'active' ? (
+                          ) : isEnabled(r) ? (
                             <span className="rounded-full bg-emerald-100 px-2 py-1 text-xs font-black text-emerald-700">نشط</span>
                           ) : (
                             <span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-black text-slate-500">غير نشط</span>
@@ -476,8 +522,8 @@ export default function RiderAccounts() {
                               <>
                                 <button onClick={() => openEdit(r)} title="تعديل" className="rounded-lg bg-sky-50 p-1.5 text-sky-600"><Edit3 size={14}/></button>
                                 <button onClick={() => openResetPin(r)} title="PIN جديد" className="rounded-lg bg-amber-50 p-1.5 text-amber-600"><Key size={14}/></button>
-                                <button onClick={() => openStatus(r)} title={r.account_status === 'active' ? 'إيقاف' : 'تفعيل'} className={`rounded-lg p-1.5 ${r.account_status === 'active' ? 'bg-rose-50 text-rose-500' : 'bg-emerald-50 text-emerald-600'}`}>
-                                  {r.account_status === 'active' ? <ToggleRight size={14}/> : <ToggleLeft size={14}/>}
+                                <button onClick={() => openStatus(r)} title={isEnabled(r) ? 'إيقاف' : 'تفعيل'} className={`rounded-lg p-1.5 ${isEnabled(r) ? 'bg-rose-50 text-rose-500' : 'bg-emerald-50 text-emerald-600'}`}>
+                                  {isEnabled(r) ? <ToggleRight size={14}/> : <ToggleLeft size={14}/>}
                                 </button>
                               </>
                             )}
@@ -494,34 +540,34 @@ export default function RiderAccounts() {
       </main>
 
       <Modal
-        open={['create_staff','create_for_row','edit'].includes(String(modalType))}
-        title={modalType === 'edit' ? `تعديل حساب — ${selected?.person_name}` : modalType === 'create_for_row' ? `إنشاء حساب — ${selected?.person_name}` : 'إضافة حساب مدير/موظف'}
-        onClose={() => { setModalType(null); setSelected(null) }}
+        open={['create_rider','create_staff','create_for_row','edit'].includes(String(modalType))}
+        title={modalType === 'create_rider' ? 'إضافة دليفري جديد' : modalType === 'edit' ? `تعديل حساب — ${selected?.person_name}` : modalType === 'create_for_row' ? `إنشاء حساب — ${selected?.person_name}` : 'إضافة حساب مدير/موظف'}
+        onClose={() => { if (!saving) { setModalType(null); setSelected(null); setFormPin('') } }}
       >
         <div className="space-y-4" dir="rtl">
-          {modalType === 'create_staff' && (
+          {(modalType === 'create_staff' || modalType === 'create_rider') && (
             <div>
-              <label className="mb-1 block text-sm font-black text-slate-700">الاسم الظاهر</label>
-              <input value={formName} onChange={e => setFormName(e.target.value)} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none" placeholder="مثال: د/ وائل أو المدير العام" />
+              <label className="mb-1 block text-sm font-black text-slate-700">{modalType === 'create_rider' ? 'اسم الدليفري بالكامل' : 'الاسم الظاهر'}</label>
+              <input value={formName} onChange={e => setFormName(e.target.value)} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none" placeholder={modalType === 'create_rider' ? 'الاسم بالكامل' : 'اسم الموظف'} />
             </div>
           )}
 
           <div>
-            <label className="mb-1 block text-sm font-black text-slate-700">Username</label>
+            <label className="mb-1 block text-sm font-black text-slate-700">اسم الدخول</label>
             <input value={formUsername} onChange={e => setFormUsername(e.target.value.replace(/\s+/g, ' '))} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none" placeholder="اسم الدخول" />
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-sm font-black text-slate-700">الدور</label>
-              <select value={formRole} onChange={e => setFormRole(e.target.value)} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none">
-                {ROLE_OPTIONS.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
+              <select disabled={modalType === 'create_rider' || modalType === 'create_for_row'} value={formRole} onChange={e => setFormRole(e.target.value)} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none">
+                {ROLE_OPTIONS.filter(r => r.value !== 'rider' || modalType === 'create_rider' || selected?.rider_id).map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
               </select>
             </div>
             <div>
               <label className="mb-1 block text-sm font-black text-slate-700">الفرع</label>
               <select value={formBranchId} onChange={e => setFormBranchId(e.target.value)} className="w-full rounded-xl border-2 border-slate-200 p-3 font-black focus:border-[#008E92] focus:outline-none">
-                <option value="">كل الفروع / غير محدد</option>
+                <option value="">{formRole === 'rider' ? 'اختر الفرع' : 'كل الفروع / غير محدد'}</option>
                 {branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
             </div>
@@ -529,8 +575,8 @@ export default function RiderAccounts() {
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-sm font-black text-slate-700">PIN جديد</label>
-              <input value={formPin} onChange={e => setFormPin(e.target.value.replace(/\D/g, '').slice(0, 4))} className="w-full rounded-xl border-2 border-slate-200 p-3 text-center font-mono text-xl font-black focus:border-[#008E92] focus:outline-none" placeholder="4 أرقام" maxLength={4} />
+              <label className="mb-1 block text-sm font-black text-slate-700">{modalType === 'edit' ? 'رقم جديد (اختياري)' : 'الرقم السري (٤ أرقام)'}</label>
+              <input inputMode="numeric" dir="ltr" autoComplete="off" value={formPin} onChange={e => setFormPin(pinInput(e.target.value))} className="w-full rounded-xl border-2 border-slate-200 p-3 text-center font-mono text-xl font-black focus:border-[#008E92] focus:outline-none" placeholder={modalType === 'edit' ? 'بدون تغيير' : '٤ أرقام'} />
             </div>
             <div>
               <label className="mb-1 block text-sm font-black text-slate-700">الحالة</label>
@@ -541,7 +587,10 @@ export default function RiderAccounts() {
             </div>
           </div>
 
-          <button onClick={() => void saveAccount()} disabled={saving} className="w-full rounded-xl bg-[#008E92] py-3 font-black text-white disabled:opacity-50">
+          {modalType === 'create_rider' && (
+            <p className="text-sm font-bold text-slate-600">هيتم إنشاء ملف الدليفري وحساب الدخول معًا. اضبط الأجر والمواعيد من بيانات الفريق.</p>
+          )}
+          <button onClick={() => void saveAccount()} disabled={saving || bulkLoading} className="w-full rounded-xl bg-[#008E92] py-3 font-black text-white disabled:opacity-50">
             {saving ? 'جاري الحفظ...' : 'حفظ الحساب'}
           </button>
         </div>
@@ -550,12 +599,12 @@ export default function RiderAccounts() {
       <Modal
         open={modalType === 'reset_pin'}
         title={`إعادة تعيين PIN — ${selected?.person_name}`}
-        onClose={() => { setModalType(null); setSelected(null) }}
+        onClose={() => { if (!saving) { setModalType(null); setSelected(null); setFormPin('') } }}
       >
         <div className="space-y-4" dir="rtl">
-          <p className="rounded-xl bg-amber-50 p-3 text-sm font-bold text-amber-800">سيظهر الرقم الجديد مرة واحدة فقط بعد الحفظ.</p>
-          <input value={formPin} onChange={e => setFormPin(e.target.value.replace(/\D/g, '').slice(0, 4))} className="w-full rounded-xl border-2 border-slate-200 p-3 text-center font-mono text-2xl font-black focus:border-[#008E92] focus:outline-none" />
-          <button onClick={() => void saveAccount({ resetOnly: true })} disabled={saving} className="w-full rounded-xl bg-amber-500 py-3 font-black text-white disabled:opacity-50">
+          <p className="rounded-xl bg-amber-50 p-3 text-sm font-bold text-amber-800">اكتب ٤ أرقام. الرقم الجديد هيحل محل القديم، وحالة الحساب هتفضل زي ما هي.</p>
+          <input inputMode="numeric" dir="ltr" autoComplete="off" value={formPin} onChange={e => setFormPin(pinInput(e.target.value))} className="w-full rounded-xl border-2 border-slate-200 p-3 text-center font-mono text-2xl font-black focus:border-[#008E92] focus:outline-none" />
+          <button onClick={() => void saveAccount({ resetOnly: true })} disabled={saving || bulkLoading} className="w-full rounded-xl bg-amber-500 py-3 font-black text-white disabled:opacity-50">
             تعيين PIN جديد
           </button>
         </div>
@@ -564,11 +613,16 @@ export default function RiderAccounts() {
       <Modal
         open={modalType === 'status'}
         title={`${formStatus === 'active' ? 'تفعيل' : 'إيقاف'} الحساب`}
-        onClose={() => { setModalType(null); setSelected(null) }}
+        onClose={() => { if (!saving) { setModalType(null); setSelected(null); setFormPin('') } }}
       >
         <div className="space-y-4" dir="rtl">
           <p className="text-sm font-bold text-slate-600">هل تريد {formStatus === 'active' ? 'تفعيل' : 'إيقاف'} حساب: <b>{selected?.person_name}</b>؟</p>
-          <button onClick={() => void saveAccount({ statusOnly: true })} disabled={saving} className={`w-full rounded-xl py-3 font-black text-white disabled:opacity-50 ${formStatus === 'active' ? 'bg-emerald-600' : 'bg-rose-600'}`}>
+          {selected?.role === 'rider' && formStatus === 'active' && (
+            <p className="rounded-xl bg-teal-50 p-3 text-sm font-bold text-teal-800">
+              {selected.rider_status !== 'active' ? 'هيتم تنشيط ملف الدليفري وحساب الدخول معًا.' : 'هيتم تفعيل حساب الدخول.'} الرقم السري والجهاز المعتمد هيفضلوا زي ما هم.
+            </p>
+          )}
+          <button onClick={() => void saveAccount({ statusOnly: true })} disabled={saving || bulkLoading} className={`w-full rounded-xl py-3 font-black text-white disabled:opacity-50 ${formStatus === 'active' ? 'bg-emerald-600' : 'bg-rose-600'}`}>
             تأكيد
           </button>
         </div>

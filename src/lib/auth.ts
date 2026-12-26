@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
-import { Rider } from './types'
+import type { Rider } from './types'
+import { normalizePin } from './riderPin'
 import { getOrCreateDeviceId, getDeviceLabel } from './deviceBinding'
 
 // ─── RIDER LOGIN (uses rider_accounts table, NOT Supabase Auth) ─────────────
@@ -30,11 +31,11 @@ export async function loginWithPin(username: string, pin: string): Promise<{
   const rawUsername = username.trim()
   // الأسماء العربية تُرسل كما هي، الأسماء اللاتينية تُحوّل لـ uppercase
   const cleanUsername = /[\u0600-\u06FF]/.test(rawUsername) ? rawUsername : rawUsername.toUpperCase()
-  const cleanPin = pin.trim()
+  const cleanPin = normalizePin(pin)
   const deviceId = getOrCreateDeviceId()
   const deviceLabel = getDeviceLabel()
 
-  // نحاول أولاً بالنسخة الجديدة التي تدعم ربط الجهاز.
+  // نرسل معرّف الجهاز في كل محاولة.
   const { data, error: fnError } = await supabase.rpc('rider_pin_login', {
     p_username: cleanUsername,
     p_pin: cleanPin,
@@ -44,22 +45,18 @@ export async function loginWithPin(username: string, pin: string): Promise<{
     p_device_label: deviceLabel,
   })
 
-  if (fnError) {
-    // fallback لو PostgREST schema cache لسه شايف الدالة القديمة
-    const { data: oldData, error: oldError } = await supabase.rpc('rider_pin_login', {
-      p_username: cleanUsername,
-      p_pin: cleanPin,
-      p_ip: null,
-      p_ua: typeof navigator !== 'undefined' ? navigator.userAgent : null,
-    })
-
-    if (oldError) {
-      return null
-    }
-    return (Array.isArray(oldData) ? oldData[0] : oldData) as any
+  // Never retry without the device ID or create a second session on a timeout.
+  if (fnError) return null
+  const result = Array.isArray(data) ? data[0] : data
+  if (result?.success !== true) return result?.success === false ? result : null
+  if (!result.session_token || !result.account_id) {
+    return { success: false, rider_name: '', message: 'لم تكتمل جلسة الدخول. حاول مرة أخرى.' }
   }
-
-  return (Array.isArray(data) ? data[0] : data) as any
+  if ((result.role || 'rider') === 'rider') {
+    if (!result.rider_id) return { success: false, rider_name: '', error: 'rider_inactive' }
+    return { ...result, must_change_pin: false }
+  }
+  return result
 }
 
 // ─── RIDER SESSION (localStorage, NOT Supabase Auth) ────────────────────────
@@ -107,7 +104,7 @@ function normalizeStoredSession(s: any): StoredRiderSession {
     branch_name: s?.branch_name || null,
     session_token: s?.session_token || null,
     role: s?.role || 'rider',
-    must_change_pin: !!s?.must_change_pin,
+    must_change_pin: (s?.role || 'rider') !== 'rider' && !!s?.must_change_pin,
     logged_in_at: loggedInAt,
     expires_at: expiresAt,
   }
@@ -183,7 +180,7 @@ export function setRiderSession(data: {
     branch_id: data.branch_id || '',
     branch_name: data.branch_name || '',
     role: data.role || 'rider',
-    must_change_pin: !!data.must_change_pin,
+    must_change_pin: (data.role || 'rider') !== 'rider' && !!data.must_change_pin,
     session_token: data.session_token || '',
     logged_in_at: loggedInAt.toISOString(),
     expires_at: data.expires_at || new Date(loggedInAt.getTime() + SESSION_DURATION_MS).toISOString(),
@@ -213,6 +210,7 @@ export function hasRiderSession(): boolean {
 
 export async function validateStoredRiderSession(): Promise<StoredRiderSession | null> {
   const local = restoreRiderSession()
+  if (local && local.role !== 'rider') return null
   if (!local?.session_token) {
     clearRiderSession()
     return null
@@ -221,8 +219,9 @@ export async function validateStoredRiderSession(): Promise<StoredRiderSession |
     const { data, error } = await supabase.rpc('rider_validate_session', { p_token: local.session_token })
     const result = (Array.isArray(data) ? data[0] : data) as any
     // خطأ اتصال أو PostgREST مؤقت لا يخرج الدليفري من الشغل؛ الرد valid=false فقط هو الذي يلغي الجلسة.
-    if (error) return local
-    if (!result?.valid) {
+    if (restoreRiderSession()?.session_token !== local.session_token) return null
+    if (error || typeof result?.valid !== 'boolean') return null
+    if (!result.valid) {
       clearRiderSession()
       return null
     }
@@ -243,11 +242,7 @@ export async function validateStoredRiderSession(): Promise<StoredRiderSession |
     return verified
   } catch {
     // فشل الشبكة المؤقت لا يساوي انتهاء الجلسة؛ نحتفظ بها حتى يعود الاتصال.
-    if (navigator.onLine) {
-      clearRiderSession()
-      return null
-    }
-    return local
+    return null
   }
 }
 

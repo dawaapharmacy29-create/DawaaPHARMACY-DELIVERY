@@ -29,7 +29,6 @@ const initialActionForm = (): ActionForm => ({
 
 type EditForm = {
   name: string
-  username: string
   phone: string
   branch_id: string
   branch_name: string
@@ -148,7 +147,6 @@ function initialExceptionForm(rider?: Rider | null, branches: Branch[] = []): Sc
 function riderToEditForm(rider: Rider): EditForm {
   return {
     name: rider.name || '',
-    username: rider.username || '',
     phone: rider.phone || '',
     branch_id: rider.branch_id || '',
     branch_name: (rider as any).branch_name || '',
@@ -239,17 +237,12 @@ export default function Riders() {
       toast.error('اسم الدليفري مطلوب')
       return
     }
-    if (!editForm.username.trim()) {
-      toast.error('Username مطلوب')
-      return
-    }
 
     const branch = branches.find(b => b.id === editForm.branch_id)
     try {
       setSavingEdit(true)
       const payload = {
         name: editForm.name.trim(),
-        username: editForm.username.trim().toUpperCase(),
         phone: editForm.phone.trim() || null,
         branch_id: editForm.branch_id || null,
         branch_name: branch?.name || editForm.branch_name || null,
@@ -264,9 +257,11 @@ export default function Riders() {
         notes: editForm.notes.trim() || null,
         updated_at: new Date().toISOString(),
       }
-      const { error } = await supabase.from('riders').update(payload).eq('id', editRider.id)
+      const { data: saved, error } = await supabase.from('riders').update(payload).eq('id', editRider.id).select('id').maybeSingle()
       if (error) throw error
-      toast.success('تم تعديل بيانات الدليفري')
+      if (!saved) throw new Error('لم يتم حفظ الملف. تأكد من صلاحية تعديل بيانات الفريق.')
+      toast.success(editRider.status !== 'active' && editForm.status === 'active'
+        ? 'تم تنشيط الملف. راجع حساب الدخول من الحسابات والأجهزة.' : 'تم تعديل بيانات الدليفري')
       setRiders(prev => prev.map(r => r.id === editRider.id ? { ...r, ...(payload as any) } : r))
       setEditRider(null)
       setEditForm(null)
@@ -669,7 +664,7 @@ export default function Riders() {
                   المواعيد والإذونات
                 </button>
                 <button
-                  onClick={() => navigate('/admin/rider-accounts')}
+                  onClick={() => navigate('/admin/rider-accounts', { state: { focusRider: rider.id } })}
                   className="rounded-xl bg-[#008E92] p-2 text-sm font-bold text-white hover:bg-[#05777B] flex items-center justify-center gap-1"
                 >
                   <AlertCircle size={16} />
@@ -718,10 +713,10 @@ export default function Riders() {
                 <span className="text-sm font-black text-slate-700">اسم الدليفري *</span>
                 <input className="dawaa-input" value={editForm.name} onChange={e => setEditForm(f => f ? ({ ...f, name: e.target.value }) : f)} />
               </label>
-              <label className="space-y-1">
-                <span className="text-sm font-black text-slate-700">Username *</span>
-                <input className="dawaa-input" value={editForm.username} onChange={e => setEditForm(f => f ? ({ ...f, username: e.target.value }) : f)} />
-              </label>
+              <button type="button" className="rounded-xl bg-teal-50 p-3 text-sm font-bold text-teal-800"
+                onClick={() => navigate('/admin/rider-accounts', { state: { focusRider: editRider?.id } })}>
+                اسم الدخول وتفعيل الحساب من الحسابات والأجهزة
+              </button>
               <label className="space-y-1">
                 <span className="text-sm font-black text-slate-700">الهاتف</span>
                 <input className="dawaa-input" value={editForm.phone} onChange={e => setEditForm(f => f ? ({ ...f, phone: e.target.value }) : f)} />
@@ -743,7 +738,7 @@ export default function Riders() {
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-sm font-black text-slate-700">الحالة</span>
+                <span className="text-sm font-black text-slate-700">حالة ملف الدليفري</span>
                 <select className="dawaa-input" value={editForm.status} onChange={e => setEditForm(f => f ? ({ ...f, status: e.target.value as EditForm['status'] }) : f)}>
                   <option value="active">نشط</option>
                   <option value="inactive">غير نشط</option>
