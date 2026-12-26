@@ -1,37 +1,25 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Eye, EyeOff, AlertCircle, Lock, User } from 'lucide-react'
+import { Eye, EyeOff, AlertCircle, User } from 'lucide-react'
 import { setRiderSession, validateStoredRiderSession } from '../lib/auth'
 import { getOrCreateDeviceId, getDeviceLabel } from '../lib/deviceBinding'
 import { supabase } from '../lib/supabase'
 import { toast } from 'sonner'
 
-type Step = 'login' | 'change_pin'
-
 export default function RiderLogin() {
   const navigate = useNavigate()
-  const [step, setStep] = useState<Step>('login')
   const [username, setUsername] = useState('')
   const [pin, setPin] = useState('')
-  const [newPin, setNewPin] = useState('')
-  const [confirmPin, setConfirmPin] = useState('')
   const [showPin, setShowPin] = useState(false)
-  const [showNewPin, setShowNewPin] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [pendingRiderId, setPendingRiderId] = useState<string | null>(null)
-  const [pendingRiderName, setPendingRiderName] = useState('')
   const [checkingSession, setCheckingSession] = useState(true)
 
   useEffect(() => {
     let active = true
     void validateStoredRiderSession().then(session => {
       if (!active) return
-      if (session?.must_change_pin) {
-        setPendingRiderId(session.rider_id)
-        setPendingRiderName(session.rider_name || '')
-        setStep('change_pin')
-      } else if (session?.rider_id) {
+      if (session?.rider_id) {
         navigate('/rider', { replace: true })
       }
       setCheckingSession(false)
@@ -126,12 +114,6 @@ export default function RiderLogin() {
         expires_at: result.expires_at || result.session_expires_at
       })
 
-      if (result.must_change_pin) {
-        setPendingRiderId(result.rider_id)
-        setPendingRiderName(result.rider_name)
-        setStep('change_pin')
-        return
-      }
 
       toast.success(`أهلاً ${result.rider_name} 👋`)
       navigate('/rider')
@@ -142,120 +124,8 @@ export default function RiderLogin() {
     }
   }
 
-  async function handleChangePin(e: React.FormEvent) {
-    e.preventDefault()
-    if (newPin.length < 4) { setError('الـ PIN لازم 4 أرقام على الأقل'); return }
-    if (newPin !== confirmPin) { setError('الـ PIN التاني مش متطابق'); return }
-    if (newPin === pin) { setError('الـ PIN الجديد لازم يختلف عن القديم'); return }
-    setLoading(true)
-    setError('')
-    try {
-      // جرب الـ RPC أولاً
-      const { data } = await supabase.rpc('rider_change_pin', {
-        p_rider_id: pendingRiderId,
-        p_new_pin:  newPin,
-        p_token: (() => { try { return JSON.parse(localStorage.getItem('dawaa_rider_session') || '{}').session_token || null } catch { return null } })()
-      })
-
-      if (data?.success === false) {
-        // Fallback: update مباشر
-        await supabase.from('riders').update({
-          pin: newPin,
-          must_change_pin: false,
-          pin_changed_at: new Date().toISOString()
-        }).eq('id', pendingRiderId)
-      }
-
-      // حدّث must_change_pin في الجلسة
-      try {
-        const raw = localStorage.getItem('dawaa_rider_session')
-        if (raw) {
-          const s = JSON.parse(raw)
-          s.must_change_pin = false
-          localStorage.setItem('dawaa_rider_session', JSON.stringify(s))
-        }
-      } catch {}
-
-      toast.success('تم تغيير الـ PIN بنجاح ✅')
-      navigate('/rider')
-    } catch (err) {
-      setError('معرفتش أغير الـ PIN. كلم الأدمن.')
-    } finally {
-      setLoading(false)
-    }
-  }
-
   if (checkingSession) {
     return <div className="flex min-h-screen items-center justify-center bg-[#061827]" dir="rtl"><div className="text-center text-white"><div className="mx-auto h-10 w-10 animate-spin rounded-full border-4 border-teal-400 border-t-transparent"/><p className="mt-3 text-sm font-black">جاري استعادة جلسة الدليفري...</p></div></div>
-  }
-
-  // ===== CHANGE PIN SCREEN =====
-  if (step === 'change_pin') {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-b from-[#061827] to-[#0a2540] p-4" dir="rtl">
-        <div className="w-full max-w-sm rounded-3xl bg-white p-8 shadow-2xl">
-          <div className="mb-6 text-center">
-            <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-100">
-              <Lock size={32} className="text-amber-600" />
-            </div>
-            <h1 className="text-2xl font-black text-[#061827]">غيّر الـ PIN</h1>
-            <p className="mt-1 text-sm text-slate-500">
-              أهلاً {pendingRiderName}، لازم تغير الـ PIN الافتراضي
-            </p>
-          </div>
-
-          <form onSubmit={handleChangePin} className="space-y-4">
-            <div>
-              <label className="mb-1 block text-sm font-black text-slate-700">PIN جديد (4-6 أرقام)</label>
-              <div className="relative">
-                <input
-                  type={showNewPin ? 'text' : 'password'}
-                  value={newPin}
-                  onChange={e => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  className="w-full rounded-2xl border-2 border-slate-200 p-3 pr-4 text-center text-2xl font-black tracking-[0.5em] focus:border-[#008E92] focus:outline-none"
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="••••"
-                  autoFocus
-                />
-                <button type="button" onClick={() => setShowNewPin(!showNewPin)}
-                  className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">
-                  {showNewPin ? <EyeOff size={18} /> : <Eye size={18} />}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-sm font-black text-slate-700">تأكيد PIN الجديد</label>
-              <input
-                type={showNewPin ? 'text' : 'password'}
-                value={confirmPin}
-                onChange={e => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                className="w-full rounded-2xl border-2 border-slate-200 p-3 text-center text-2xl font-black tracking-[0.5em] focus:border-[#008E92] focus:outline-none"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="••••"
-              />
-            </div>
-
-            {error && (
-              <div className="flex items-center gap-2 rounded-xl bg-rose-50 p-3">
-                <AlertCircle size={16} className="text-rose-500 flex-shrink-0" />
-                <p className="text-sm font-bold text-rose-700">{error}</p>
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={loading || newPin.length < 4}
-              className="w-full rounded-2xl bg-[#008E92] py-4 font-black text-white hover:bg-[#05777B] disabled:opacity-50"
-            >
-              {loading ? 'جاري الحفظ...' : 'حفظ PIN الجديد'}
-            </button>
-          </form>
-        </div>
-      </div>
-    )
   }
 
   // ===== LOGIN SCREEN =====

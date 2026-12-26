@@ -226,7 +226,7 @@ export default function RiderAccounts() {
         p_branch_id: formBranchId || selected?.branch_id || null,
         p_new_pin: pin || null,
         p_status: options?.statusOnly ? formStatus : (formStatus || 'active'),
-        p_force_change: !!pin,
+        p_force_change: (options?.resetOnly || options?.statusOnly ? selected?.role || formRole || 'rider' : formRole) !== 'rider' && !!pin,
         p_reason: options?.resetOnly ? 'إعادة تعيين PIN من صفحة كل الحسابات'
           : options?.statusOnly ? 'تعديل حالة الحساب من صفحة كل الحسابات'
           : 'حفظ حساب من صفحة كل الحسابات',
@@ -277,7 +277,7 @@ export default function RiderAccounts() {
           p_branch_id: row.branch_id || null,
           p_new_pin: pin,
           p_status: 'active',
-          p_force_change: true,
+          p_force_change: false,
           p_reason: 'إنشاء حسابات دليفري تلقائي من صفحة كل الحسابات',
         })
         if (error) throw error
