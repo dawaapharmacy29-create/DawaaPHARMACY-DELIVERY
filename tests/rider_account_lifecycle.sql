@@ -52,7 +52,7 @@ begin
   response:=public.admin_save_staff_account(aid,rid,'stale','stale','admin',null,'1000','active',true,null,proof,'deactivate');
   if response->>'success' is distinct from 'true' or (public.rider_validate_session(ticket)->>'valid')::boolean then raise exception 'deactivation'; end if;
   if public.rider_pin_login(label,'098765',null,'Test',device,'Test')->>'error' is distinct from 'account_inactive' then raise exception 'inactive login'; end if;
-  update public.riders set status='inactive',active=false where id=rid;
+  update public.riders set status='inactive',active=false,branch_id=null,username=label||'-profile' where id=rid;
   response:=public.admin_save_staff_account(aid,rid,'stale','stale','admin',null,'1000','inactive',true,null,proof,'activate');
   if response->>'success' is distinct from 'true' or response->>'pin_changed' is distinct from 'false' then raise exception 'activation %',response->>'message'; end if;
   response:=public.rider_pin_login(label,'098765',null,'Test',device,'Test')::jsonb;
@@ -61,6 +61,9 @@ begin
     or public.rider_get_operating_dashboard_fast(ticket)->>'success' is distinct from 'true' then raise exception 'reactivation login'; end if;
   response:=public.admin_save_staff_account(aid,rid,'stale','stale','admin',null,'0109','inactive',true,null,proof,'reset');
   if response->>'success' is distinct from 'true' or (public.rider_validate_session(ticket)->>'valid')::boolean then raise exception 'PIN reset'; end if;
+  if not exists(select 1 from public.riders where id=rid and branch_id is null and username=label||'-profile') then
+    raise exception 'activation or reset changed the independent profile';
+  end if;
   if public.rider_pin_login(label,'098765',null,'Test',device,'Test')->>'error' is distinct from 'wrong_pin' then raise exception 'old PIN still accepted'; end if;
   response:=public.rider_pin_login(label,'0109',null,'Test',device,'Test')::jsonb;
   if response->>'success' is distinct from 'true' or response->>'must_change_pin' is distinct from 'false' then raise exception 'reset login'; end if;

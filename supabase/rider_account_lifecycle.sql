@@ -205,12 +205,35 @@ begin
     values(p_display_name,p_username,p_branch_id,branch_label,p_status,p_status='active',p_status='active',false)
     returning id into p_rider_id;
   end if;
-  result:=delivery_private.admin_save_staff_account(p_account_id,p_rider_id,p_display_name,p_username,
-    p_role,p_branch_id,p_new_pin,p_status,p_force_change,p_reason)::jsonb;
-  if (result->>'success')::boolean is distinct from true or result->>'account_id' is null then
-    raise exception using message=coalesce(result->>'message','لم يتم حفظ الحساب');
+  -- A status or PIN action is never a profile edit. In particular, do not
+  -- copy an account's branch/alias onto an independently maintained profile.
+  if p_action in ('activate','deactivate','reset') then
+    saved_id:=a.id;
+    if p_action='reset' then
+      update public.rider_accounts set
+        pin_hash=extensions.crypt(p_new_pin,extensions.gen_salt('bf')),pin_plain=null,
+        pin_changed_at=now(),pin_enabled=(a.status='active'),must_change_pin=coalesce(p_force_change,true),
+        failed_attempts=0,last_failed_at=null
+      where id=saved_id;
+      if p_role='rider' then
+        update public.riders set pin_changed_at=now() where id=p_rider_id;
+      end if;
+      insert into public.rider_pin_reset_audit(rider_id,account_id,rider_name,username,reset_by,reset_by_name,reason,force_change)
+      values(p_rider_id,saved_id,a.display_name,a.username,auth.uid(),
+        coalesce((select email from auth.users where id=auth.uid()),actor),p_reason,coalesce(p_force_change,true));
+    else
+      update public.rider_accounts set status=p_status, pin_enabled=(p_status='active') where id=saved_id;
+    end if;
+    result:=jsonb_build_object('success',true,'account_id',saved_id,'rider_id',p_rider_id,
+      'username',a.username,'role',p_role,'branch_id',a.branch_id,'pin_changed',p_action='reset');
+  else
+    result:=delivery_private.admin_save_staff_account(p_account_id,p_rider_id,p_display_name,p_username,
+      p_role,p_branch_id,p_new_pin,p_status,p_force_change,p_reason)::jsonb;
+    if (result->>'success')::boolean is distinct from true or result->>'account_id' is null then
+      raise exception using message=coalesce(result->>'message','لم يتم حفظ الحساب');
+    end if;
+    saved_id:=(result->>'account_id')::uuid;
   end if;
-  saved_id:=(result->>'account_id')::uuid;
   if p_role='rider' then
     update public.rider_accounts set pin_enabled=p_status='active',must_change_pin=false
       where id=saved_id and rider_id=p_rider_id and role='rider';
@@ -228,7 +251,7 @@ begin
   if p_status='inactive' or p_new_pin is not null or p_role is distinct from a.role then
     delete from delivery_private.account_edit_sessions where account_id=saved_id;
   end if;
-  if p_new_pin is not null then
+  if p_new_pin is not null and p_action<>'reset' then
     update public.rider_pin_reset_audit set force_change=coalesce(p_force_change,true),
       reset_by_name=case when auth.uid() is null then actor else reset_by_name end
       where account_id=saved_id and created_at=now();
