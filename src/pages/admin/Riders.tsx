@@ -9,6 +9,14 @@ import { getOperationalPeriod } from '../../lib/helpers'
 import { supabase } from '../../lib/supabase'
 import { toast } from 'sonner'
 import TeamAdminTabs from '../../components/TeamAdminTabs'
+import { useAdminAccess } from '../../hooks/useAdminAccess'
+
+type LoginSummary = {
+  rider_id: string
+  username: string | null
+  account_status: string
+  pin_enabled: boolean
+}
 
 type ActionForm = {
   action_type: 'notice' | 'deduction_request' | 'reward_request' | 'shift_note'
@@ -168,6 +176,29 @@ function toNumber(value: string) {
 
 export default function Riders() {
   const navigate = useNavigate()
+  const { canAccess } = useAdminAccess()
+  const manageAccounts = canAccess('rider_accounts')
+  const [logins, setLogins] = useState<Map<string, LoginSummary> | null>(null)
+
+  // Only the account username is accepted as the primary sign-in name.
+  useEffect(() => {
+    if (!manageAccounts) return
+    let cancelled = false
+    async function loadLoginNames() {
+      const { data, error } = await supabase.from('staff_accounts_full_view')
+        .select('rider_id,username,account_status,pin_enabled').eq('account_scope', 'rider')
+      if (cancelled) return
+      if (error) {
+        toast.error('تعذر تحميل أسماء الدخول. راجع صفحة الحسابات والأجهزة.')
+        return
+      }
+      const byId = new Map<string, LoginSummary>()
+      for (const row of (data || []) as LoginSummary[]) byId.set(row.rider_id, row)
+      setLogins(byId)
+    }
+    void loadLoginNames()
+    return () => { cancelled = true }
+  }, [manageAccounts])
   const [search, setSearch] = useState('')
   const [leaveModalOpen, setLeaveModalOpen] = useState(false)
   const [selectedRider, setSelectedRider] = useState<{id: string, branchId: string} | null>(null)
@@ -215,8 +246,10 @@ export default function Riders() {
     loadData()
   }, [])
 
+  const query = search.trim().toLowerCase()
   const filteredRiders = riders.filter(r =>
-    r.name?.includes(search) || r.username?.toLowerCase().includes(search.toLowerCase()) || r.branch_id?.includes(search)
+    [r.name, manageAccounts ? logins?.get(r.id)?.username : r.username, getBranchName(r.branch_id), r.branch_id]
+      .some(value => value?.toLowerCase().includes(query))
   )
 
   function getBranchName(branchId: string | null): string {
@@ -576,6 +609,12 @@ export default function Riders() {
                 <p className="mt-1 text-sm font-bold text-slate-500">البيانات الأساسية والأسعار والحالة والإجازة الأسبوعية. الجداول والحسابات ليها صفحات مستقلة.</p>
               </div>
             </div>
+            {manageAccounts && (
+              <button onClick={() => navigate('/admin/rider-accounts', { state: { newRider: true } })}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#008E92] px-4 py-3 text-sm font-black text-white">
+                <PlusCircle size={16} /> إضافة دليفري جديد
+              </button>
+            )}
             <button onClick={() => navigate('/admin/rider-actions')} className="inline-flex items-center gap-2 rounded-xl bg-amber-50 px-4 py-2 text-xs font-black text-amber-800 hover:bg-amber-100">
               <ShieldAlert size={16}/> قرارات وملاحظات
             </button>
@@ -606,7 +645,11 @@ export default function Riders() {
               <div className="flex items-start justify-between gap-4 mb-3">
                 <div>
                   <h3 className="text-lg font-black">{rider.name}</h3>
-                  <p className="text-sm text-slate-500">@{rider.username}</p>
+                  {manageAccounts && logins && (
+                    <p className="text-sm text-slate-600">
+                      {logins.get(rider.id)?.username ? <>اسم الدخول <b dir="auto">{logins.get(rider.id)?.username}</b></> : 'بدون حساب دخول'}
+                    </p>
+                  )}
                   <p className="text-sm text-slate-500">{getBranchName(rider.branch_id)}</p>
                 </div>
                 <span className={`rounded-full px-3 py-1 text-xs font-black ${rider.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>
@@ -663,13 +706,15 @@ export default function Riders() {
                   <Calendar size={16} />
                   المواعيد والإذونات
                 </button>
-                <button
+                {manageAccounts && <button
                   onClick={() => navigate('/admin/rider-accounts', { state: { focusRider: rider.id } })}
                   className="rounded-xl bg-[#008E92] p-2 text-sm font-bold text-white hover:bg-[#05777B] flex items-center justify-center gap-1"
                 >
                   <AlertCircle size={16} />
-                  الأجهزة والحساب
-                </button>
+                  {!logins ? 'الحساب والأجهزة' : !logins.get(rider.id)?.username ? 'إنشاء حساب دخول'
+                    : logins.get(rider.id)?.account_status !== 'active' || !logins.get(rider.id)?.pin_enabled || rider.status !== 'active'
+                      ? 'مراجعة التفعيل' : 'تعديل حساب الدخول'}
+                </button>}
                 <button
                   onClick={() => openActionModal(rider)}
                   className="rounded-xl bg-amber-500 p-2 text-sm font-black text-white hover:bg-amber-600 flex items-center justify-center gap-1"
@@ -713,10 +758,10 @@ export default function Riders() {
                 <span className="text-sm font-black text-slate-700">اسم الدليفري *</span>
                 <input className="dawaa-input" value={editForm.name} onChange={e => setEditForm(f => f ? ({ ...f, name: e.target.value }) : f)} />
               </label>
-              <button type="button" className="rounded-xl bg-teal-50 p-3 text-sm font-bold text-teal-800"
+              {manageAccounts && <button type="button" className="rounded-xl bg-teal-50 p-3 text-sm font-bold text-teal-800"
                 onClick={() => navigate('/admin/rider-accounts', { state: { focusRider: editRider?.id } })}>
-                اسم الدخول وتفعيل الحساب من الحسابات والأجهزة
-              </button>
+                تعديل اسم الدخول أو تفعيل الحساب
+              </button>}
               <label className="space-y-1">
                 <span className="text-sm font-black text-slate-700">الهاتف</span>
                 <input className="dawaa-input" value={editForm.phone} onChange={e => setEditForm(f => f ? ({ ...f, phone: e.target.value }) : f)} />
