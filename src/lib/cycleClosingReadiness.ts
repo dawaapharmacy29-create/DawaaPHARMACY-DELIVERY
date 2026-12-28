@@ -18,7 +18,12 @@ export function getCycleClosingReadiness(orders: readonly Record<string, any>[],
   const missingPhotoTrips = trips.filter(trip =>
     !trip.duplicate_of && !String(trip.proof_image_path || trip.proof_image_url || '').trim()
   )
+  const unverifiedMissingPhotoTrips = missingPhotoTrips.filter(trip =>
+    tripDecisionState(trip) === 'counted'
+    && text(trip.review_status) !== 'approved' && !trip.approved_at
+  )
   return {
+    unverifiedMissingPhotoTrips: unverifiedMissingPhotoTrips.length,
     pendingNonDuplicateOrders: pendingOrders.length - pendingDuplicateOrders.length,
     pendingDuplicateOrders: pendingDuplicateOrders.length,
     pendingTrips: pendingTrips.length,
