@@ -144,6 +144,7 @@ export default function CycleClosingCenter() {
       rejectedTrips: rejectedTrips.length,
       pendingTrips: readiness.pendingTrips,
       missingProofTrips: readiness.missingPhotoTrips,
+      unverifiedMissingPhotoTrips: readiness.unverifiedMissingPhotoTrips,
       deliveredValue,
     }
   }, [orders, trips])
@@ -177,10 +178,11 @@ export default function CycleClosingCenter() {
   const blockers = useMemo(() => [
     { label: 'أوردرات تنتظر قرار الاحتساب', value: summary.pendingOrders, route: '/admin/reconciliation' },
     { label: 'مشاوير تنتظر قرارًا', value: summary.pendingTrips, route: '/admin/trips' },
+    { label: 'مشاوير بلا صورة أو اعتماد صريح', value: summary.unverifiedMissingPhotoTrips, route: '/admin/trips' },
     { label: 'تكرارات تنتظر قرارًا', value: summary.duplicates, route: '/admin/duplicate-invoices' },
   ], [summary])
 
-  const readyForReports = blockers.every(item => item.value === 0)
+  const readyForReports = !loading && !refreshing && !error && blockers.every(item => item.value === 0)
   const reportsReady = totalReports > 0 && approvedReports === totalReports
   const archiveVerified = archiveAssets > 0 && verifiedArchiveAssets === archiveAssets
   const cycleStatus = cycleRow?.status || (selectedFrom === initialCycle.start && selectedTo === initialCycle.end ? 'open' : 'under_review')
