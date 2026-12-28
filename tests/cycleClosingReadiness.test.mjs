@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { getCycleClosingReadiness } from '../src/lib/cycleClosingReadiness.ts'
+import { getCycleClosingReadiness } from './cycleClosingReadiness.ts'
 
 const counted = { status:'delivered', is_countable:true, final_count_status:'counted', bconnect_match_status:'matched', needs_review:false }
 const trip = { status:'approved', review_status:'approved', is_countable:true, needs_review:false }
@@ -29,5 +29,16 @@ test('genuinely pending orders and trips stay blocking and are not double-counte
   ], [{ status:'pending_approval', review_status:'pending', is_countable:false }])
   assert.equal(result.pendingNonDuplicateOrders, 1)
   assert.equal(result.pendingDuplicateOrders, 0)
+  assert.equal(result.pendingTrips, 1)
+})
+
+
+test('a legacy completed trip without proof or explicit approval remains a blocker', () => {
+  const result = getCycleClosingReadiness([], [
+    { status:'completed', is_countable:true },
+    { status:'completed', is_countable:true, approved_at:'2026-12-25T12:00:00Z' },
+    { status:'pending_approval', review_status:'pending' },
+  ])
+  assert.equal(result.unverifiedMissingPhotoTrips, 1)
   assert.equal(result.pendingTrips, 1)
 })
