@@ -7,7 +7,8 @@ import { isDelivered, isFailed, isMultiplier } from '../../lib/deliveryAnalytics
 import { cycleForDate, CYCLE_STATUS_LABELS, type DeliveryCycleStatus } from '../../lib/deliveryCycles'
 import { supabase } from '../../lib/supabase'
 import OperationsAdminTabs from '../../components/OperationsAdminTabs'
-import { uniqueDeliveryInvoiceValue } from '../../lib/duplicateVisitAccounting'
+import { orderDecisionState, tripDecisionState, uniqueDeliveryInvoiceValue } from '../../lib/duplicateVisitAccounting'
+import { getCycleClosingReadiness } from '../../lib/cycleClosingReadiness'
 
 type CycleDbRow = {
   id: string
@@ -34,16 +35,8 @@ type RiderSummary = {
   pendingTrips: number
 }
 
-const FINAL_ORDER_STATUSES = new Set(['delivered', 'failed', 'cancelled', 'canceled'])
-const APPROVED_TRIP_STATUSES = new Set(['approved', 'completed', 'countable'])
-const REJECTED_TRIP_STATUSES = new Set(['rejected', 'cancelled', 'canceled'])
-
 function normalized(value: unknown) {
   return String(value ?? '').trim().toLowerCase()
-}
-
-function tripStatus(row: any) {
-  return normalized(row.review_status || row.status)
 }
 
 function english(value: number) {
@@ -130,28 +123,27 @@ export default function CycleClosingCenter() {
   const summary = useMemo(() => {
     const deliveredOrders = orders.filter(isDelivered)
     const failedOrders = orders.filter(isFailed)
-    const pendingOrders = orders.filter(order => !FINAL_ORDER_STATUSES.has(normalized(order.status)))
-    const duplicates = orders.filter(order => Boolean(order.is_duplicate_invoice) || normalized(order.final_count_status).includes('duplicate'))
-    const multiplierOrders = deliveredOrders.filter(isMultiplier)
-    const oneOrders = deliveredOrders.filter(order => !isMultiplier(order))
-    const approvedTrips = trips.filter(trip => APPROVED_TRIP_STATUSES.has(tripStatus(trip)) && trip.is_countable !== false && !trip.duplicate_of)
-    const rejectedTrips = trips.filter(trip => REJECTED_TRIP_STATUSES.has(tripStatus(trip)) || trip.is_countable === false)
-    const pendingTrips = trips.filter(trip => !APPROVED_TRIP_STATUSES.has(tripStatus(trip)) && !REJECTED_TRIP_STATUSES.has(tripStatus(trip)) && !trip.duplicate_of)
-    const missingProofTrips = trips.filter(trip => !trip.duplicate_of && !String(trip.proof_image_path || trip.proof_image_url || '').trim())
+    const readiness = getCycleClosingReadiness(orders, trips)
+    const countedOrders = orders.filter(order => orderDecisionState(order) === 'counted')
+    const multiplierOrders = countedOrders.filter(isMultiplier)
+    const oneOrders = countedOrders.filter(order => !isMultiplier(order))
+    const approvedTrips = trips.filter(trip => tripDecisionState(trip) === 'counted')
+    const rejectedTrips = trips.filter(trip => tripDecisionState(trip) === 'excluded' && !trip.duplicate_of)
     const deliveredValue = uniqueDeliveryInvoiceValue(deliveredOrders)
     return {
       totalOrders: orders.length,
       deliveredOrders: deliveredOrders.length,
       failedOrders: failedOrders.length,
-      pendingOrders: pendingOrders.length,
-      duplicates: duplicates.length,
+      pendingOrders: readiness.pendingNonDuplicateOrders,
+      duplicates: readiness.pendingDuplicateOrders,
+      operationalOpen: readiness.operationalOpen,
       oneOrders: oneOrders.length,
       multiplierOrders: multiplierOrders.length,
       totalTrips: trips.filter(trip => !trip.duplicate_of).length,
       approvedTrips: approvedTrips.length,
       rejectedTrips: rejectedTrips.length,
-      pendingTrips: pendingTrips.length,
-      missingProofTrips: missingProofTrips.length,
+      pendingTrips: readiness.pendingTrips,
+      missingProofTrips: readiness.missingPhotoTrips,
       deliveredValue,
     }
   }, [orders, trips])
@@ -165,27 +157,27 @@ export default function CycleClosingCenter() {
       const rider = riderMap.get(riderId) as any
       const riderOrders = orders.filter(order => String(order.rider_id) === riderId)
       const deliveredOrders = riderOrders.filter(isDelivered)
+      const countedOrders = riderOrders.filter(order => orderDecisionState(order) === 'counted')
       const riderTrips = trips.filter(trip => String(trip.rider_id) === riderId && !trip.duplicate_of)
       return {
         riderId,
         riderName: rider?.name || rider?.username || riderOrders[0]?.rider_name || riderTrips[0]?.rider_name || 'دليفري غير محدد',
         branchName: rider?.branch_name || riderOrders[0]?.branch_name || riderTrips[0]?.branch_name || '—',
-        orders1x: deliveredOrders.filter(order => !isMultiplier(order)).length,
-        orders15x: deliveredOrders.filter(isMultiplier).length,
+        orders1x: countedOrders.filter(order => !isMultiplier(order)).length,
+        orders15x: countedOrders.filter(isMultiplier).length,
         delivered: deliveredOrders.length,
         failed: riderOrders.filter(isFailed).length,
-        approvedTrips: riderTrips.filter(trip => APPROVED_TRIP_STATUSES.has(tripStatus(trip)) && trip.is_countable !== false).length,
-        rejectedTrips: riderTrips.filter(trip => REJECTED_TRIP_STATUSES.has(tripStatus(trip)) || trip.is_countable === false).length,
-        pendingTrips: riderTrips.filter(trip => !APPROVED_TRIP_STATUSES.has(tripStatus(trip)) && !REJECTED_TRIP_STATUSES.has(tripStatus(trip))).length,
+        approvedTrips: riderTrips.filter(trip => tripDecisionState(trip) === 'counted').length,
+        rejectedTrips: riderTrips.filter(trip => tripDecisionState(trip) === 'excluded').length,
+        pendingTrips: riderTrips.filter(trip => tripDecisionState(trip) === 'pending').length,
       }
     }).sort((a, b) => b.delivered - a.delivered || a.riderName.localeCompare(b.riderName, 'ar'))
   }, [orders, trips, riders])
 
   const blockers = useMemo(() => [
-    { label: 'أوردرات بلا حالة نهائية', value: summary.pendingOrders, route: '/admin/reconciliation' },
+    { label: 'أوردرات تنتظر قرار الاحتساب', value: summary.pendingOrders, route: '/admin/reconciliation' },
     { label: 'مشاوير تنتظر قرارًا', value: summary.pendingTrips, route: '/admin/trips' },
-    { label: 'مشاوير بدون إثبات', value: summary.missingProofTrips, route: '/admin/trips' },
-    { label: 'فواتير مشتبه في تكرارها', value: summary.duplicates, route: '/admin/duplicate-invoices' },
+    { label: 'تكرارات تنتظر قرارًا', value: summary.duplicates, route: '/admin/duplicate-invoices' },
   ], [summary])
 
   const readyForReports = blockers.every(item => item.value === 0)
@@ -240,11 +232,16 @@ export default function CycleClosingCenter() {
       {!readyForReports && <section className="rounded-[28px] border border-amber-200 bg-amber-50 p-5">
         <div className="mb-3 flex items-center gap-2 font-black text-amber-900"><AlertTriangle size={20}/> عوائق تمنع اعتماد الدورة</div>
         <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
-          {blockers.map(item => <button key={item.label} type="button" onClick={() => navigate(item.route)} className="flex items-center justify-between rounded-2xl bg-white p-4 text-right shadow-sm">
+          {blockers.map(item => <button key={item.label} type="button" onClick={() => navigate(`${item.route}?from=${encodeURIComponent(selectedFrom)}&to=${encodeURIComponent(selectedTo)}`)} className="flex items-center justify-between rounded-2xl bg-white p-4 text-right shadow-sm">
             <span className="font-black text-slate-700">{item.label}</span><span className={`rounded-full px-3 py-1 font-black ${item.value ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>{english(item.value)}</span>
           </button>)}
         </div>
       </section>}
+
+      <section className="rounded-[28px] border border-slate-200 bg-slate-50 p-5 text-sm font-bold text-slate-700">
+        <p>حالات التوصيل غير النهائية: {english(summary.operationalOpen)}. قد يكون لبعضها قرار احتساب إداري مستقل؛ راجع حالتها التشغيلية.</p>
+        <p>مشاوير بلا صورة: {english(summary.missingProofTrips)}، وتشمل المعتمدة بقرار إداري. راجع دليل كل حالة عند الحاجة.</p>
+      </section>
 
       <section className="overflow-hidden rounded-[30px] border bg-white shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b p-5">
