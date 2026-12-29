@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Eye, EyeOff, AlertCircle, User } from 'lucide-react'
-import { loginWithPin, setRiderSession, validateStoredRiderSession } from '../lib/auth'
+import { loginWithPin, setRiderSession } from '../lib/auth'
 import { pinInput, friendlyRiderError } from '../lib/riderPin'
+import { useRiderResume } from '../hooks/useRiderResume'
 import { toast } from 'sonner'
 
 export default function RiderLogin() {
@@ -12,19 +13,7 @@ export default function RiderLogin() {
   const [showPin, setShowPin] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [checkingSession, setCheckingSession] = useState(true)
-
-  useEffect(() => {
-    let active = true
-    void validateStoredRiderSession().then(session => {
-      if (active && session?.rider_id && session.role === 'rider') {
-        navigate('/rider', { replace: true })
-      }
-    }).catch(() => {
-      if (active) setError('تعذر فتح الجلسة المحفوظة. افتح التطبيق في المتصفح المعتاد.')
-    }).finally(() => { if (active) setCheckingSession(false) })
-    return () => { active = false }
-  }, [navigate])
+  const { checkingSession, canRetry, retry } = useRiderResume()
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault()
@@ -71,6 +60,14 @@ export default function RiderLogin() {
         </div>
 
         <div className="rounded-3xl bg-white p-8 shadow-2xl">
+          {canRetry && (
+            <div className="mb-4 rounded-2xl bg-amber-50 p-3 text-sm font-bold text-amber-950" role="status">
+              تعذّر التحقق من جلسة المندوب المحفوظة. راجع الاتصال وحاول تاني.
+              <button type="button" disabled={loading} onClick={retry} className="mt-2 block w-full rounded-xl bg-teal-700 p-3 text-white">
+                إعادة التحقق من الجلسة
+              </button>
+            </div>
+          )}
           <form onSubmit={handleLogin} className="space-y-5">
             {/* Username */}
             <div>

@@ -36,8 +36,9 @@ function createApp() {
   const routes = []
   const notices = []
   let result
-  let states = [], effects = [], first, cursor, component
+  let states = [], effects = [], first, cursor, component, previousDeps = []
   const jsx = (type, props) => ({ type, props })
+  const navigate = path => routes.push(path)
   const imports = {
     storage: {
       setItem: (k, v) => values.set(k, v), getItem: k => values.get(k) ?? null,
@@ -49,11 +50,15 @@ function createApp() {
         if (first) states[i] = typeof initial === 'function' ? initial() : initial
         return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value }]
       },
-      useEffect(fn) { if (first) effects.push(fn) },
+      useEffect(fn, deps) {
+        const i = cursor++
+        if (first || !deps || deps.some((dep, j) => dep !== previousDeps[i]?.[j])) effects.push(fn)
+        previousDeps[i] = deps
+      },
       useMemo(fn) { return fn() },
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
-    'react-router-dom': { useNavigate: () => path => routes.push(path) },
+    'react-router-dom': { useNavigate: () => navigate },
     'lucide-react': {},
     sonner: { toast: { success: message => notices.push(message) } },
     '../components/PwaInstallPrompt': {},
@@ -64,6 +69,7 @@ function createApp() {
   imports['./riderPin'] = imports['../lib/riderPin'] = load('src/lib/riderPin.ts', imports)
   imports['../lib/permissions'] = load('src/lib/permissions.ts', imports)
   const auth = imports['../lib/auth'] = load('src/lib/auth.ts', imports)
+  imports['../hooks/useRiderResume'] = load('src/hooks/useRiderResume.ts', imports)
   function render() {
     cursor = 0
     const tree = component()
@@ -78,6 +84,12 @@ function createApp() {
       states = []
       effects = []
       component = load('src/pages/' + page + '.tsx', imports).default
+      render()
+      effects.forEach(fn => fn())
+      await new Promise(resolve => setImmediate(resolve))
+    },
+    async runEffectsAfterUpdate() {
+      effects = []
       render()
       effects.forEach(fn => fn())
       await new Promise(resolve => setImmediate(resolve))
@@ -208,4 +220,74 @@ test('profile editing and activation are separate from credential changes', asyn
     assert.equal(params.p_new_pin, null)
     assert.equal(params.p_force_change, false)
   }
+})
+
+for (const page of ['Login','RiderLogin']) {
+  test(page + ' resumes the verified account without login or PIN on relaunch', async () => {
+    const app = createApp()
+    app.auth.setRiderSession(rider)
+    app.reply({...rider,valid:true})
+    await app.mount(page)
+    assert.deepEqual(app.routes,['/rider'])
+    assert.deepEqual(app.calls.map(c=>c.name),['rider_validate_session'])
+  })
+
+  test(page + ' retains the saved session on connection errors and offers retry', async () => {
+    const app=createApp()
+    app.auth.setRiderSession(rider)
+    app.reply(null)
+    await app.mount(page)
+    assert.deepEqual(app.routes,[])
+    assert.equal(app.auth.restoreRiderSession().session_token,rider.session_token)
+    const retry=elements(app.render(),'button').find(b=>String(b.children).includes('إعادة التحقق'))
+    assert.ok(retry)
+    app.reply({...rider,valid:true})
+    retry.onClick()
+    await app.runEffectsAfterUpdate()
+    assert.deepEqual(app.calls.map(c => c.name), ['rider_validate_session', 'rider_validate_session'])
+    assert.deepEqual(app.routes,['/rider'])
+  })
+
+  test(page + ' refuses revoked, mismatched, expired and unverified identities', async () => {
+    for(const resp of [{valid:false},{valid:true},{...rider,valid:true,account_id:'other'},
+        {...rider,valid:true,rider_id:'other'},{...rider,valid:true,role:'admin'}]) {
+      const app=createApp()
+      app.auth.setRiderSession(rider)
+      app.reply(resp)
+      await app.mount(page)
+      assert.deepEqual(app.routes,[])
+      if(!resp.valid)assert.equal(app.auth.restoreRiderSession(),null)
+    }
+    const app=createApp()
+    app.auth.setRiderSession({...rider, expires_at:'2000-01-01T00:00:00Z'})
+    await app.mount(page)
+    assert.deepEqual(app.routes,[])
+    assert.equal(app.calls.length,0)
+    app.auth.setRiderSession({...rider,role:'general_manager'})
+    await app.mount(page)
+    assert.deepEqual(app.routes,[])
+    assert.equal(app.calls.length,0)
+  })
+}
+
+test('a mobile storage quota error cannot erase the saved session', async()=>{
+  const app=createApp()
+  app.auth.setRiderSession(rider)
+  app.imports.storage.setItem=()=>{throw new Error('quota')}
+  app.reply({...rider, valid:true})
+  await app.mount('Login')
+  assert.deepEqual(app.routes,['/rider'])
+  assert.equal(app.auth.restoreRiderSession().session_token,rider.session_token)
+})
+
+test('an obsolete rejection never clears a later rider session',async()=>{
+  const app=createApp()
+  app.auth.setRiderSession(rider)
+  let resolve
+  app.imports['./supabase'].supabase.rpc=()=>new Promise(done=>{resolve=done})
+  const check=app.auth.validateStoredRiderSession()
+  app.auth.setRiderSession({...rider,session_token:'later'})
+  resolve({data:{valid:false}})
+  assert.equal(await check,null)
+  assert.equal(app.auth.restoreRiderSession().session_token,'later')
 })
