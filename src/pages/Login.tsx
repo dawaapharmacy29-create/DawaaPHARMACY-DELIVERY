@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Eye, EyeOff, AlertCircle, User, Lock } from 'lucide-react'
 import { clearRiderSession, getUserProfile, loginUnified, loginWithPin, resolveAdminLogin, setRiderSession } from '../lib/auth'
 import { supabase } from '../lib/supabase'
+import { useRiderResume } from '../hooks/useRiderResume'
 import { toast } from 'sonner'
 import { pinInput, normalizePin, friendlyRiderError } from '../lib/riderPin'
 import { isManagerRole } from '../lib/permissions'
@@ -16,6 +17,7 @@ function normalizeUsername(value: string) {
 
 export default function Login() {
   const navigate = useNavigate()
+  const { checkingSession, canRetry, retry } = useRiderResume()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [showPwd, setShowPwd] = useState(false)
@@ -130,6 +132,7 @@ export default function Login() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (loading || checkingSession) return
     if (!username.trim() || !password.trim()) {
       setError('اكتب اسم المستخدم وكلمة السر الأول')
       return
@@ -175,6 +178,10 @@ export default function Login() {
     }
   }
 
+  if (checkingSession) {
+    return <div role="status" dir="rtl" className="flex min-h-screen items-center justify-center bg-[#061827] p-4 font-bold text-white">جاري استعادة جلسة الدليفري...</div>
+  }
+
   return (
     <>
     <PwaInstallPrompt />
@@ -209,6 +216,14 @@ export default function Login() {
               </p>
             </div>
 
+            {canRetry && (
+              <div className="mb-4 rounded-2xl bg-amber-50 p-3 text-sm font-bold text-amber-950" role="status">
+                تعذّر التحقق من جلسة المندوب المحفوظة. راجع الاتصال وحاول تاني.
+                <button type="button" disabled={loading} onClick={retry} className="mt-2 block w-full rounded-xl bg-teal-700 p-3 text-white">
+                  إعادة التحقق من الجلسة
+                </button>
+              </div>
+            )}
             <form onSubmit={handleSubmit} className="space-y-5">
               <div>
                 <label className="dawaa-label">

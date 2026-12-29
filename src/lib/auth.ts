@@ -121,29 +121,31 @@ export function restoreRiderSession(): StoredRiderSession | null {
         clearRiderSession()
         return null
       }
-      localStorage.setItem(RIDER_SESSION_KEY, JSON.stringify(session))
+      // A read must not delete a valid session if mobile storage is full.
       return session
     }
+
+    const riderId = localStorage.getItem('rider_id')
+    const riderName = localStorage.getItem('rider_name')
+    if (!riderId && !riderName) return null
+
+    const legacy = normalizeStoredSession({
+      rider_id: riderId,
+      rider_name: riderName,
+      branch_id: localStorage.getItem('rider_branch_id'),
+      branch_name: localStorage.getItem('rider_branch_name'),
+      session_token: localStorage.getItem('rider_session_token'),
+      role: 'rider',
+      logged_in_at: new Date().toISOString(),
+    })
+    try { localStorage.setItem(RIDER_SESSION_KEY, JSON.stringify(legacy)) } catch {
+      // The legacy token still has to pass server validation.
+    }
+    return legacy
   } catch {
-    clearRiderSession()
+    // An unavailable storage API is not evidence of revocation.
     return null
   }
-
-  const riderId = localStorage.getItem('rider_id')
-  const riderName = localStorage.getItem('rider_name')
-  if (!riderId && !riderName) return null
-
-  const legacy = normalizeStoredSession({
-    rider_id: riderId,
-    rider_name: riderName,
-    branch_id: localStorage.getItem('rider_branch_id'),
-    branch_name: localStorage.getItem('rider_branch_name'),
-    session_token: localStorage.getItem('rider_session_token'),
-    role: 'rider',
-    logged_in_at: new Date().toISOString(),
-  })
-  localStorage.setItem(RIDER_SESSION_KEY, JSON.stringify(legacy))
-  return legacy
 }
 
 export function getRiderSession(): {
@@ -210,11 +212,7 @@ export function hasRiderSession(): boolean {
 
 export async function validateStoredRiderSession(): Promise<StoredRiderSession | null> {
   const local = restoreRiderSession()
-  if (local && local.role !== 'rider') return null
-  if (!local?.session_token) {
-    clearRiderSession()
-    return null
-  }
+  if (local?.role !== 'rider' || !local.session_token) return null
   try {
     const { data, error } = await supabase.rpc('rider_validate_session', { p_token: local.session_token })
     const result = (Array.isArray(data) ? data[0] : data) as any
@@ -225,6 +223,9 @@ export async function validateStoredRiderSession(): Promise<StoredRiderSession |
       clearRiderSession()
       return null
     }
+    if (!result.rider_id || !result.account_id || result.role !== 'rider' ||
+        (local.rider_id && result.rider_id !== local.rider_id) ||
+        (local.account_id && result.account_id !== local.account_id)) return null
     const verified: StoredRiderSession = normalizeStoredSession({
       ...local,
       account_id: result.account_id || local.account_id,
@@ -238,7 +239,12 @@ export async function validateStoredRiderSession(): Promise<StoredRiderSession |
       expires_at: result.expires_at || local.expires_at,
       session_token: local.session_token,
     })
-    localStorage.setItem(RIDER_SESSION_KEY, JSON.stringify(verified))
+    try {
+      localStorage.setItem(RIDER_SESSION_KEY, JSON.stringify(verified))
+    } catch {
+      // Keep using the already verified token only for this same stored identity.
+      if (local.rider_id !== verified.rider_id || restoreRiderSession()?.session_token !== local.session_token) return null
+    }
     return verified
   } catch {
     // فشل الشبكة المؤقت لا يساوي انتهاء الجلسة؛ نحتفظ بها حتى يعود الاتصال.
